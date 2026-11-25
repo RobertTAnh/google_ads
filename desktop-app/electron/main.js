@@ -19,42 +19,27 @@ function startupScriptPath() {
   );
 }
 
-function vbsRunLine(exePath, appArg) {
-  const cmd = appArg ? `"${exePath}" "${appArg}"` : `"${exePath}"`;
-  return `WshShell.Run "${cmd.replace(/"/g, '""')}", 1, False`;
-}
-
 function applyOpenAtLogin(enabled) {
   const on = Boolean(enabled);
-  if (process.platform !== "win32") {
-    app.setLoginItemSettings({ openAtLogin: on });
-    return;
-  }
-
-  // Gỡ bản registry cũ (lỗi khi đường dẫn có khoảng trắng).
+  const appRoot = path.join(__dirname, "..");
+  // Electron joins login-item arguments into a Windows command line. Quote the
+  // development app path explicitly so folders containing spaces are kept as
+  // one argument (for example: D:\\1 Code App\\...).
+  const loginArgs = app.isPackaged
+    ? []
+    : [`"${appRoot.replace(/"/g, '\\"')}"`];
   app.setLoginItemSettings({
-    openAtLogin: false,
+    openAtLogin: on,
     path: process.execPath,
-    args: [],
+    args: loginArgs,
   });
 
-  const scriptPath = startupScriptPath();
-  if (!on) {
-    try {
-      fs.unlinkSync(scriptPath);
-    } catch {
-      /* ignore */
-    }
-    return;
+  // Dọn launcher VBS cũ vì Windows Script Host có thể bị policy chặn.
+  try {
+    fs.unlinkSync(startupScriptPath());
+  } catch {
+    /* ignore */
   }
-
-  const appRoot = path.join(__dirname, "..");
-  const launchCmd = app.isPackaged
-    ? vbsRunLine(process.execPath)
-    : vbsRunLine(process.execPath, appRoot);
-  const vbs = `Set WshShell = CreateObject("WScript.Shell")\r\n${launchCmd}\r\n`;
-  fs.mkdirSync(path.dirname(scriptPath), { recursive: true });
-  fs.writeFileSync(scriptPath, vbs, "ascii");
 }
 
 function safeApplyOpenAtLogin(enabled) {
@@ -439,8 +424,7 @@ function pickMetrics(payload) {
   };
 }
 
-ipcMain.handle("fetch-overview", async (_event, payload) => {
-  const dateFilter = payload?.dateFilter || { date_range: "TODAY" };
+async function collectAccounts() {
   let alerts = [];
   let runwayApiEnabled = true;
   try {
@@ -489,7 +473,14 @@ ipcMain.handle("fetch-overview", async (_event, payload) => {
     }
   }
 
-  const list = Array.from(accounts.values());
+  return { list: Array.from(accounts.values()), alertByCid, runwayApiEnabled };
+}
+
+ipcMain.handle("fetch-overview", async (_event, payload) => {
+  const dateFilter = payload?.dateFilter || { date_range: "TODAY" };
+  const collected = await collectAccounts();
+  const { list, alertByCid } = collected;
+  let { runwayApiEnabled } = collected;
   const rows = await mapPool(list, 4, async (account) => {
     let metrics = {
       name: account.name,
@@ -545,6 +536,72 @@ ipcMain.handle("fetch-overview", async (_event, payload) => {
   });
 
   return { ok: true, rows };
+});
+
+ipcMain.handle("fetch-optimization-scores", async () => {
+  const { list } = await collectAccounts();
+  const rows = await mapPool(list, 4, async (account) => {
+    try {
+      const data = await railway.optimizationScore(state, account.customerId, account.mccId);
+      const result = data?.result || {};
+      const campaigns = (Array.isArray(result.campaigns) ? result.campaigns : []).map((row) => ({
+        id: String(row.campaign_id || ""),
+        name: String(row.campaign_name || ""),
+        status: String(row.status || ""),
+        channel: String(row.advertising_channel_type || ""),
+        score: row.optimization_score_percent == null ? null : Number(row.optimization_score_percent),
+      }));
+      return {
+        customerId: account.customerId,
+        name: String(result.descriptive_name || account.name || ""),
+        mccId: account.mccId || "",
+        score: result.optimization_score_percent == null ? null : Number(result.optimization_score_percent),
+        campaigns,
+        error: "",
+      };
+    } catch (err) {
+      return {
+        customerId: account.customerId,
+        name: account.name || "",
+        mccId: account.mccId || "",
+        score: null,
+        campaigns: [],
+        error: err.message || "Không lấy được điểm tối ưu.",
+      };
+    }
+  });
+  return { ok: true, rows };
+});
+
+ipcMain.handle("set-account-follow", async (_event, payload) => {
+  const customerId = railway.normalizeCid(payload?.customerId);
+  if (customerId.length !== 10) {
+    throw new Error("CID phải đủ 10 chữ số.");
+  }
+  const follow = Boolean(payload?.follow);
+  const existing = state.accounts.find((row) => row.customerId === customerId);
+  if (existing) {
+    state = saveState({
+      ...state,
+      accounts: state.accounts.map((row) => (row.customerId === customerId ? { ...row, follow } : row)),
+    });
+  } else {
+    state = saveState({
+      ...state,
+      accounts: [
+        ...state.accounts,
+        {
+          customerId,
+          name: String(payload?.name || "").trim(),
+          mccId: String(payload?.mccId || "").replace(/\D/g, ""),
+          addedAt: new Date().toISOString(),
+          autoDismissRecommendations: false,
+          follow,
+        },
+      ],
+    });
+  }
+  return publicState();
 });
 
 ipcMain.handle("fetch-metrics", async (_event, payload) => {

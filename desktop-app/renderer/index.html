@@ -43,6 +43,49 @@
           </div>
         </div>
 
+        <nav id="side-nav" class="side-nav">
+          <button type="button" class="nav-item active" data-page="budget">
+            <span class="nav-icon">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z" />
+                <path d="M12 9v4M12 17h.01" />
+              </svg>
+            </span>
+            <span class="nav-text">
+              <b>Cảnh báo ngân sách</b>
+              <small>Ngân sách còn lại, ngày còn chạy</small>
+            </span>
+            <span id="nav-count-budget" class="nav-count hidden"></span>
+          </button>
+          <button type="button" class="nav-item" data-page="follow">
+            <span class="nav-icon">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="m12 2 3.1 6.3 6.9 1-5 4.9 1.2 6.8L12 17.8 5.8 21l1.2-6.8-5-4.9 6.9-1z" />
+              </svg>
+            </span>
+            <span class="nav-text">
+              <b>Dự án theo dõi sát</b>
+              <small>Tài khoản đã gắn sao</small>
+            </span>
+            <span id="nav-count-follow" class="nav-count neutral hidden"></span>
+          </button>
+          <button type="button" class="nav-item" data-page="score">
+            <span class="nav-icon">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <circle cx="12" cy="12" r="9" />
+                <path d="M12 7v5l3 2" />
+              </svg>
+            </span>
+            <span class="nav-text">
+              <b>Điểm tối ưu hóa</b>
+              <small>Thấp điểm lên đầu</small>
+            </span>
+            <span id="nav-count-score" class="nav-count hidden"></span>
+          </button>
+        </nav>
+
+        <div class="sidebar-spacer"></div>
+
         <form id="add-form" class="add-form">
           <label for="cid-input">Thêm tài khoản</label>
           <div class="add-row">
@@ -57,20 +100,16 @@
           </div>
           <div id="add-error" class="form-error"></div>
         </form>
-
-        <div class="account-search">
-          <input id="account-search" type="search" placeholder="Tìm tài khoản..." />
-        </div>
-        <div id="account-list" class="account-list"></div>
       </aside>
 
       <main class="main">
         <header class="topbar">
           <div class="topbar-title">
-            <button id="back-overview" class="back-link hidden" type="button">← Tất cả tài khoản</button>
+            <button id="back-overview" class="back-link hidden" type="button">← Quay lại</button>
             <div class="title-row">
-              <h1 id="account-name">Tất cả tài khoản</h1>
+              <h1 id="account-name">Cảnh báo ngân sách</h1>
               <button id="rename-btn" class="edit-name hidden" type="button" title="Đổi tên hiển thị">✎</button>
+              <button id="follow-btn" class="follow-toggle hidden" type="button">☆ Theo dõi sát</button>
             </div>
             <p id="account-cid" class="muted">Chỉ số kỳ đã chọn và ngân sách còn lại</p>
           </div>
@@ -95,7 +134,10 @@
 
         <section id="overview" class="overview hidden">
           <div id="overview-kpis" class="kpi-row"></div>
-          <div id="overview-status" class="table-status"></div>
+          <div class="list-toolbar">
+            <div id="overview-status" class="table-status"></div>
+            <input id="list-search" type="search" placeholder="Tìm tài khoản, CID..." />
+          </div>
           <div class="table-wrap">
             <table id="overview-table">
               <thead></thead>
@@ -106,8 +148,8 @@
 
         <section id="empty-main" class="empty-main hidden">
           <div class="empty-card">
-            <h2>Chưa có tài khoản</h2>
-            <p>Thêm CID ở cột trái, hoặc đợi tab cảnh báo ngân sách trên Railway có dữ liệu.</p>
+            <h2 id="empty-title">Chưa có tài khoản</h2>
+            <p id="empty-text">Thêm CID ở cột trái, hoặc đợi tab cảnh báo ngân sách trên Railway có dữ liệu.</p>
           </div>
         </section>
 

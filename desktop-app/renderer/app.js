@@ -9,11 +9,15 @@ const els = {
   setupAutostart: document.getElementById("setup-autostart"),
   setupSave: document.getElementById("setup-save"),
   setupError: document.getElementById("setup-error"),
+  sideNav: document.getElementById("side-nav"),
+  navCount: {
+    budget: document.getElementById("nav-count-budget"),
+    follow: document.getElementById("nav-count-follow"),
+    score: document.getElementById("nav-count-score"),
+  },
   addForm: document.getElementById("add-form"),
   cidInput: document.getElementById("cid-input"),
   addError: document.getElementById("add-error"),
-  accountSearch: document.getElementById("account-search"),
-  accountList: document.getElementById("account-list"),
   accountName: document.getElementById("account-name"),
   accountCid: document.getElementById("account-cid"),
   emptyMain: document.getElementById("empty-main"),
@@ -21,7 +25,9 @@ const els = {
   overviewKpis: document.getElementById("overview-kpis"),
   overviewStatus: document.getElementById("overview-status"),
   overviewTable: document.getElementById("overview-table"),
+  listSearch: document.getElementById("list-search"),
   backOverview: document.getElementById("back-overview"),
+  followBtn: document.getElementById("follow-btn"),
   detail: document.getElementById("account-detail"),
   kpiRow: document.getElementById("kpi-row"),
   autoDismiss: document.getElementById("auto-dismiss"),
@@ -51,17 +57,39 @@ const els = {
   toast: document.getElementById("toast"),
 };
 
+const PAGES = {
+  budget: {
+    title: "Cảnh báo ngân sách",
+    subtitle: "Chỉ số kỳ đã chọn • tài khoản sắp hết ngân sách được đưa lên đầu",
+  },
+  follow: {
+    title: "Dự án theo dõi sát",
+    subtitle: "Các tài khoản đã gắn sao ★ • chỉ số kỳ đã chọn, ngân sách và điểm tối ưu",
+  },
+  score: {
+    title: "Điểm tối ưu hóa",
+    subtitle: "Điểm Google Ads hiện tại (không phụ thuộc kỳ) • dưới 60% đỏ, 60–80% vàng",
+  },
+};
+
 const state = {
   settings: null,
-  view: "overview",
+  page: "budget",
+  view: "list",
   selectedCid: null,
   tab: "campaigns",
   date: null,
   kpis: null,
   rows: [],
   overviewRows: [],
+  overviewLoaded: false,
+  overviewLoading: false,
   budgetByCid: {},
-  columns: [],
+  scoreRows: [],
+  scoreByCid: {},
+  scoreLoaded: false,
+  scoreLoading: false,
+  listFilter: "",
   filter: "",
   sortKey: "cost",
   sortDir: "desc",
@@ -94,6 +122,10 @@ function googleName(row) {
   return row?.name || localAccount(row?.customerId)?.name || "";
 }
 
+function isFollowed(customerId) {
+  return Boolean(localAccount(customerId)?.follow);
+}
+
 function formatMoney(value) {
   const n = Number(value || 0);
   return new Intl.NumberFormat("vi-VN", {
@@ -120,6 +152,8 @@ function formatDays(value) {
 }
 
 const LOW_RUNWAY_DAYS = 4;
+const SCORE_DANGER = 60;
+const SCORE_WARN = 80;
 
 function isLowDays(value) {
   return value != null && !Number.isNaN(Number(value)) && Number(value) < LOW_RUNWAY_DAYS;
@@ -133,6 +167,31 @@ function daysTone(value) {
 
 function isLowRunway(row) {
   return isLowDays(row?.days_remaining);
+}
+
+function hasScore(value) {
+  return value != null && !Number.isNaN(Number(value));
+}
+
+function scoreTone(value) {
+  if (!hasScore(value)) return "";
+  if (Number(value) < SCORE_DANGER) return "danger";
+  if (Number(value) < SCORE_WARN) return "warn";
+  return "ok";
+}
+
+function formatScore(value) {
+  return hasScore(value) ? `${formatNumber(value, 1)}%` : "—";
+}
+
+function scoreCell(value) {
+  if (!hasScore(value)) return `<span class="muted-cell">Chưa có điểm</span>`;
+  const tone = scoreTone(value);
+  const width = Math.max(0, Math.min(100, Number(value)));
+  return `<div class="score-cell">
+    <div class="score-bar"><i class="${tone}" style="width:${width}%"></i></div>
+    <span class="badge ${tone}">${formatScore(value)}</span>
+  </div>`;
 }
 
 function derived(row) {
@@ -161,96 +220,99 @@ function setBusy(message) {
   els.tableStatus.textContent = message || "";
 }
 
-function sortedSidebarAccounts(accounts) {
-  return [...accounts].sort((a, b) => {
-    const aDays = state.budgetByCid[a.customerId]?.days_remaining;
-    const bDays = state.budgetByCid[b.customerId]?.days_remaining;
-    const aLow = isLowDays(aDays);
-    const bLow = isLowDays(bDays);
-    if (aLow !== bLow) return aLow ? -1 : 1;
-    if (aLow && bLow) return aDays - bDays;
-    return String(a.alias || a.name || a.customerId).localeCompare(String(b.alias || b.name || b.customerId), "vi");
-  });
+function matchesListFilter(row) {
+  const q = state.listFilter.trim().toLowerCase();
+  if (!q) return true;
+  const hay = `${displayName(row)} ${row.name} ${row.customerId} ${formatCid(row.customerId)}`.toLowerCase();
+  return hay.includes(q);
 }
 
-function renderAccounts() {
-  const q = els.accountSearch.value.trim().toLowerCase();
-  const accounts = sortedSidebarAccounts(state.settings?.accounts || []).filter((row) => {
-    const hay = `${row.alias} ${row.name} ${row.customerId} ${formatCid(row.customerId)}`.toLowerCase();
-    return !q || hay.includes(q);
-  });
-  els.accountList.innerHTML = "";
-
-  const home = document.createElement("div");
-  home.className = `account-item home${state.view === "overview" ? " active" : ""}`;
-  home.innerHTML = `<div class="meta"><div class="name">Tất cả tài khoản</div><div class="cid">Trang tổng quan</div></div>`;
-  home.addEventListener("click", () => showOverview());
-  els.accountList.appendChild(home);
-
-  if (!accounts.length) {
-    const empty = document.createElement("div");
-    empty.className = "muted";
-    empty.style.padding = "10px";
-    empty.textContent = "Chưa ghim tài khoản. Nhập CID rồi bấm Thêm.";
-    els.accountList.appendChild(empty);
+function setNavCount(el, count, tone) {
+  if (!count) {
+    el.classList.add("hidden");
     return;
   }
-  for (const row of accounts) {
-    const days = state.budgetByCid[row.customerId]?.days_remaining;
-    const tone = daysTone(days);
-    const item = document.createElement("div");
-    item.className = `account-item${row.customerId === state.selectedCid && state.view === "detail" ? " active" : ""}`;
-    item.innerHTML = `
-      <div class="meta">
-        <div class="name" title="${escapeHtml(row.alias ? `Google: ${row.name}` : row.name)}">${escapeHtml(displayName(row))}</div>
-        <div class="cid">${escapeHtml(formatCid(row.customerId))}</div>
-      </div>
-      <div>
-        ${days != null ? `<div class="days ${tone}">${escapeHtml(formatDays(days))}</div>` : ""}
-        <button class="edit" type="button" title="Đổi tên hiển thị">✎</button>
-        <button class="remove" type="button" title="Xóa">✕</button>
-      </div>
-    `;
-    item.addEventListener("click", () => selectAccount(row.customerId));
-    item.querySelector(".edit").addEventListener("click", (ev) => {
+  el.textContent = String(count);
+  el.className = `nav-count ${tone || ""}`.trim();
+}
+
+function renderNav() {
+  els.sideNav.querySelectorAll(".nav-item").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.page === state.page);
+  });
+  setNavCount(els.navCount.budget, state.overviewRows.filter(isLowRunway).length, "danger");
+  setNavCount(
+    els.navCount.follow,
+    (state.settings?.accounts || []).filter((row) => row.follow).length,
+    "neutral"
+  );
+  const scores = state.scoreRows.map((row) => row.score).filter(hasScore);
+  const red = scores.filter((v) => v < SCORE_DANGER).length;
+  const yellow = scores.filter((v) => v >= SCORE_DANGER && v < SCORE_WARN).length;
+  if (red) setNavCount(els.navCount.score, red, "danger");
+  else setNavCount(els.navCount.score, yellow, "warn");
+}
+
+function renderKpiCards(target, cards) {
+  target.innerHTML = cards
+    .map(
+      ([label, value, tone]) =>
+        `<article class="kpi${tone ? ` kpi-${tone}` : ""}"><label>${label}</label><b>${value}</b></article>`
+    )
+    .join("");
+}
+
+function nameCell(row) {
+  return `<td class="name-cell">
+    <div class="name-wrap">
+      <span>${escapeHtml(displayName(row))}${
+        localAccount(row.customerId)?.alias && row.name
+          ? `<small class="google-name">${escapeHtml(row.name)}</small>`
+          : ""
+      }</span>
+      <button type="button" class="row-edit" title="Đổi tên hiển thị">✎</button>
+    </div>
+  </td>`;
+}
+
+function actionsCell(row, { allowDelete = true } = {}) {
+  const followed = isFollowed(row.customerId);
+  return `<td class="col-actions">
+    <div class="row-actions">
+      <button type="button" class="row-star${followed ? " on" : ""}" title="${
+        followed ? "Bỏ theo dõi sát" : "Theo dõi sát"
+      }">${followed ? "★" : "☆"}</button>
+      ${allowDelete ? `<button type="button" class="row-delete" title="Xóa khỏi theo dõi">✕</button>` : ""}
+    </div>
+  </td>`;
+}
+
+function bindRowActions(tbody, rows) {
+  tbody.querySelectorAll("tr[data-cid]").forEach((tr) => {
+    const row = rows.find((item) => item.customerId === tr.dataset.cid);
+    tr.addEventListener("click", () => selectAccount(tr.dataset.cid));
+    tr.querySelector(".row-edit")?.addEventListener("click", (ev) => {
       ev.stopPropagation();
       openAliasEditor(row);
     });
-    item.querySelector(".remove").addEventListener("click", async (ev) => {
+    tr.querySelector(".row-star")?.addEventListener("click", async (ev) => {
       ev.stopPropagation();
-      await unwatchAccount(row.customerId, displayName(row));
+      await toggleFollow(row);
     });
-    els.accountList.appendChild(item);
-  }
+    tr.querySelector(".row-delete")?.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      await unwatchAccount(tr.dataset.cid, displayName(row));
+    });
+  });
 }
 
-function showEmpty() {
-  state.view = "overview";
-  state.selectedCid = null;
-  els.emptyMain.classList.remove("hidden");
-  els.overview.classList.add("hidden");
-  els.detail.classList.add("hidden");
-  els.backOverview.classList.add("hidden");
-  els.renameBtn.classList.add("hidden");
-  els.accountName.textContent = "Tất cả tài khoản";
-  els.accountCid.textContent = "Thêm CID để bắt đầu";
-  renderAccounts();
+function emptyRow(colspan, text) {
+  return `<tr class="empty-row"><td colspan="${colspan}">${escapeHtml(text)}</td></tr>`;
 }
 
-function showOverviewScreen() {
-  state.view = "overview";
-  state.selectedCid = null;
-  els.emptyMain.classList.add("hidden");
-  els.overview.classList.remove("hidden");
-  els.detail.classList.add("hidden");
-  els.backOverview.classList.add("hidden");
-  els.renameBtn.classList.add("hidden");
-  els.accountName.textContent = "Tất cả tài khoản";
-  els.accountCid.textContent = "Chỉ số kỳ đã chọn • ngân sách còn lại từ cảnh báo ngân sách";
-  renderAccounts();
-}
+/* ---------- Tab 1: cảnh báo ngân sách ---------- */
 
-function sortOverviewRows(rows) {
+function sortBudgetRows(rows) {
   return [...rows].sort((a, b) => {
     const aLow = isLowRunway(a);
     const bLow = isLowRunway(b);
@@ -260,86 +322,299 @@ function sortOverviewRows(rows) {
   });
 }
 
-function renderOverviewKpis(rows) {
-  const low = rows.filter(isLowRunway).length;
-  const cost = rows.reduce((sum, row) => sum + Number(row.cost || 0), 0);
-  const clicks = rows.reduce((sum, row) => sum + Number(row.clicks || 0), 0);
-  const conv = rows.reduce((sum, row) => sum + Number(row.conversions || 0), 0);
-  const cards = [
-    ["Tài khoản", formatNumber(rows.length)],
-    ["Chi phí kỳ", formatMoney(cost)],
-    ["Click", formatNumber(clicks)],
-    ["Chuyển đổi", formatNumber(conv, 2)],
-    [`Còn dưới ${LOW_RUNWAY_DAYS} ngày`, String(low)],
-    ["NS còn lại", formatMoney(rows.reduce((sum, row) => sum + Number(row.remaining_budget || 0), 0))],
-  ];
-  els.overviewKpis.innerHTML = cards
-    .map(([label, value]) => `<article class="kpi"><label>${label}</label><b>${value}</b></article>`)
-    .join("");
-}
+function renderBudgetPage() {
+  const all = state.overviewRows;
+  const low = all.filter(isLowRunway).length;
+  renderKpiCards(els.overviewKpis, [
+    ["Tài khoản", formatNumber(all.length)],
+    [`Còn dưới ${LOW_RUNWAY_DAYS} ngày`, String(low), low ? "danger" : ""],
+    ["NS còn lại", formatMoney(all.reduce((sum, row) => sum + Number(row.remaining_budget || 0), 0))],
+    ["Chi phí kỳ", formatMoney(all.reduce((sum, row) => sum + Number(row.cost || 0), 0))],
+    ["Click", formatNumber(all.reduce((sum, row) => sum + Number(row.clicks || 0), 0))],
+    ["Chuyển đổi", formatNumber(all.reduce((sum, row) => sum + Number(row.conversions || 0), 0), 2)],
+  ]);
 
-function renderOverviewTable(rows) {
+  const rows = sortBudgetRows(all).filter(matchesListFilter);
   const thead = els.overviewTable.querySelector("thead");
   const tbody = els.overviewTable.querySelector("tbody");
   thead.innerHTML = `<tr>
     <th>Tài khoản</th>
     <th>CID</th>
+    <th class="num">Ngày còn</th>
+    <th class="num">NS còn lại</th>
+    <th class="num">NS/ngày</th>
     <th class="num">Chi phí</th>
     <th class="num">Click</th>
-    <th class="num">Hiện</th>
     <th class="num">CTR</th>
     <th class="num">Conv</th>
     <th class="num">CPA</th>
-    <th class="num">NS/ngày</th>
-    <th class="num">NS còn lại</th>
-    <th class="num">Ngày còn</th>
     <th class="col-actions"></th>
   </tr>`;
   if (!rows.length) {
-    tbody.innerHTML = `<tr><td colspan="12">Chưa có tài khoản để hiển thị.</td></tr>`;
+    tbody.innerHTML = emptyRow(11, state.overviewLoading ? "Đang tải..." : "Không có tài khoản phù hợp.");
     return;
   }
   tbody.innerHTML = rows
     .map((row) => {
-      const derivedRow = derived(row);
-      const tone = daysTone(row.days_remaining);
-      return `<tr class="${isLowRunway(row) ? "row-low" : ""}" data-cid="${escapeHtml(row.customerId)}">
-        <td class="name-cell">
-          <div class="name-wrap">
-            <span>${escapeHtml(displayName(row))}${
-              localAccount(row.customerId)?.alias && row.name
-                ? `<small class="google-name">${escapeHtml(row.name)}</small>`
-                : ""
-            }</span>
-            <button type="button" class="row-edit" title="Đổi tên hiển thị">✎</button>
-          </div>
-        </td>
+      const d = derived(row);
+      return `<tr class="${isLowRunway(row) ? "row-danger" : ""}" data-cid="${escapeHtml(row.customerId)}">
+        ${nameCell(row)}
         <td class="cid-cell">${escapeHtml(formatCid(row.customerId))}</td>
-        <td class="num">${formatMoney(derivedRow.cost)}</td>
-        <td class="num">${formatNumber(derivedRow.clicks)}</td>
-        <td class="num">${formatNumber(derivedRow.impressions)}</td>
-        <td class="num">${formatPct(derivedRow.ctr)}</td>
-        <td class="num">${formatNumber(derivedRow.conversions, 2)}</td>
-        <td class="num">${formatMoney(derivedRow.cpa || 0)}</td>
-        <td class="num">${row.daily_budget == null ? "—" : formatMoney(row.daily_budget)}</td>
+        <td class="num"><span class="badge ${daysTone(row.days_remaining)}">${escapeHtml(formatDays(row.days_remaining))}</span></td>
         <td class="num">${row.remaining_budget == null ? "—" : formatMoney(row.remaining_budget)}</td>
-        <td class="num"><span class="badge ${tone}">${escapeHtml(formatDays(row.days_remaining))}</span></td>
-        <td class="col-actions"><button type="button" class="row-delete" title="Xóa khỏi theo dõi">✕</button></td>
+        <td class="num">${row.daily_budget == null ? "—" : formatMoney(row.daily_budget)}</td>
+        <td class="num">${formatMoney(d.cost)}</td>
+        <td class="num">${formatNumber(d.clicks)}</td>
+        <td class="num">${formatPct(d.ctr)}</td>
+        <td class="num">${formatNumber(d.conversions, 2)}</td>
+        <td class="num">${formatMoney(d.cpa || 0)}</td>
+        ${actionsCell(row)}
       </tr>`;
     })
     .join("");
-  tbody.querySelectorAll("tr[data-cid]").forEach((tr) => {
-    const row = rows.find((item) => item.customerId === tr.dataset.cid);
-    tr.addEventListener("click", () => selectAccount(tr.dataset.cid));
-    tr.querySelector(".row-edit")?.addEventListener("click", (ev) => {
-      ev.stopPropagation();
-      openAliasEditor(row);
-    });
-    tr.querySelector(".row-delete")?.addEventListener("click", async (ev) => {
-      ev.stopPropagation();
-      await unwatchAccount(tr.dataset.cid, displayName(row));
-    });
+  bindRowActions(tbody, rows);
+}
+
+/* ---------- Tab 2: dự án theo dõi sát ---------- */
+
+function followRows() {
+  const byCid = new Map(state.overviewRows.map((row) => [row.customerId, row]));
+  return (state.settings?.accounts || [])
+    .filter((acc) => acc.follow)
+    .map((acc) => ({
+      ...(byCid.get(acc.customerId) || { customerId: acc.customerId, name: acc.name, mccId: acc.mccId }),
+      score: state.scoreByCid[acc.customerId]?.score ?? null,
+    }));
+}
+
+function followPriority(row) {
+  if (isLowRunway(row)) return 0;
+  if (scoreTone(row.score) === "danger") return 1;
+  if (scoreTone(row.score) === "warn") return 2;
+  return 3;
+}
+
+function renderFollowPage() {
+  const all = followRows();
+  const lowBudget = all.filter(isLowRunway).length;
+  const lowScore = all.filter((row) => scoreTone(row.score) === "danger").length;
+  renderKpiCards(els.overviewKpis, [
+    ["Dự án theo dõi", formatNumber(all.length)],
+    [`NS dưới ${LOW_RUNWAY_DAYS} ngày`, String(lowBudget), lowBudget ? "danger" : ""],
+    [`Điểm dưới ${SCORE_DANGER}%`, state.scoreLoaded ? String(lowScore) : "…", lowScore ? "danger" : ""],
+    ["Chi phí kỳ", formatMoney(all.reduce((sum, row) => sum + Number(row.cost || 0), 0))],
+    ["Click", formatNumber(all.reduce((sum, row) => sum + Number(row.clicks || 0), 0))],
+    ["Chuyển đổi", formatNumber(all.reduce((sum, row) => sum + Number(row.conversions || 0), 0), 2)],
+  ]);
+
+  const rows = [...all]
+    .sort((a, b) => {
+      const pa = followPriority(a);
+      const pb = followPriority(b);
+      if (pa !== pb) return pa - pb;
+      if (pa === 0) return Number(a.days_remaining) - Number(b.days_remaining);
+      if (pa <= 2) return Number(a.score) - Number(b.score);
+      return Number(b.cost || 0) - Number(a.cost || 0);
+    })
+    .filter(matchesListFilter);
+
+  const thead = els.overviewTable.querySelector("thead");
+  const tbody = els.overviewTable.querySelector("tbody");
+  thead.innerHTML = `<tr>
+    <th>Tài khoản</th>
+    <th>CID</th>
+    <th class="num">Ngày còn</th>
+    <th class="num">NS còn lại</th>
+    <th>Điểm tối ưu</th>
+    <th class="num">Chi phí</th>
+    <th class="num">Click</th>
+    <th class="num">CTR</th>
+    <th class="num">Conv</th>
+    <th class="num">CPA</th>
+    <th class="col-actions"></th>
+  </tr>`;
+  if (!rows.length) {
+    tbody.innerHTML = emptyRow(
+      11,
+      all.length
+        ? "Không có dự án phù hợp."
+        : "Chưa có dự án nào. Bấm ☆ ở tab Cảnh báo ngân sách hoặc Điểm tối ưu để thêm vào danh sách theo dõi sát."
+    );
+    return;
+  }
+  tbody.innerHTML = rows
+    .map((row) => {
+      const d = derived(row);
+      const rowTone = isLowRunway(row) || scoreTone(row.score) === "danger" ? "row-danger" : scoreTone(row.score) === "warn" ? "row-warn" : "";
+      return `<tr class="${rowTone}" data-cid="${escapeHtml(row.customerId)}">
+        ${nameCell(row)}
+        <td class="cid-cell">${escapeHtml(formatCid(row.customerId))}</td>
+        <td class="num"><span class="badge ${daysTone(row.days_remaining)}">${escapeHtml(formatDays(row.days_remaining))}</span></td>
+        <td class="num">${row.remaining_budget == null ? "—" : formatMoney(row.remaining_budget)}</td>
+        <td>${state.scoreLoaded ? scoreCell(row.score) : `<span class="muted-cell">Đang tải...</span>`}</td>
+        <td class="num">${formatMoney(d.cost)}</td>
+        <td class="num">${formatNumber(d.clicks)}</td>
+        <td class="num">${formatPct(d.ctr)}</td>
+        <td class="num">${formatNumber(d.conversions, 2)}</td>
+        <td class="num">${formatMoney(d.cpa || 0)}</td>
+        ${actionsCell(row, { allowDelete: false })}
+      </tr>`;
+    })
+    .join("");
+  bindRowActions(tbody, rows);
+}
+
+/* ---------- Tab 3: điểm tối ưu hóa ---------- */
+
+function sortScoreRows(rows) {
+  return [...rows].sort((a, b) => {
+    const aHas = hasScore(a.score);
+    const bHas = hasScore(b.score);
+    if (aHas !== bHas) return aHas ? -1 : 1;
+    if (aHas && bHas && a.score !== b.score) return a.score - b.score;
+    return String(displayName(a)).localeCompare(String(displayName(b)), "vi");
   });
+}
+
+function lowestCampaign(row) {
+  return (row.campaigns || []).filter((c) => hasScore(c.score)).sort((a, b) => a.score - b.score)[0] || null;
+}
+
+function renderScorePage() {
+  const all = state.scoreRows;
+  const scored = all.filter((row) => hasScore(row.score));
+  const red = scored.filter((row) => row.score < SCORE_DANGER).length;
+  const yellow = scored.filter((row) => row.score >= SCORE_DANGER && row.score < SCORE_WARN).length;
+  const green = scored.length - red - yellow;
+  const avg = scored.length ? scored.reduce((sum, row) => sum + row.score, 0) / scored.length : null;
+  renderKpiCards(els.overviewKpis, [
+    ["Tài khoản có điểm", `${formatNumber(scored.length)} / ${formatNumber(all.length)}`],
+    [`Dưới ${SCORE_DANGER}%`, String(red), red ? "danger" : ""],
+    [`${SCORE_DANGER}–${SCORE_WARN}%`, String(yellow), yellow ? "warn" : ""],
+    [`Từ ${SCORE_WARN}%`, String(green), green ? "ok" : ""],
+    ["Điểm trung bình", formatScore(avg), scoreTone(avg)],
+    ["Chưa có điểm", String(all.length - scored.length)],
+  ]);
+
+  const rows = sortScoreRows(all).filter(matchesListFilter);
+  const thead = els.overviewTable.querySelector("thead");
+  const tbody = els.overviewTable.querySelector("tbody");
+  thead.innerHTML = `<tr>
+    <th>Tài khoản</th>
+    <th>CID</th>
+    <th>Điểm tài khoản</th>
+    <th>Campaign điểm thấp nhất</th>
+    <th class="num" title="Số campaign điểm dưới ${SCORE_DANGER}%">Camp. &lt; ${SCORE_DANGER}%</th>
+    <th class="num" title="Số campaign điểm ${SCORE_DANGER}–${SCORE_WARN}%">Camp. ${SCORE_DANGER}–${SCORE_WARN}%</th>
+    <th class="num" title="Số campaign đang chạy">Số camp.</th>
+    <th class="col-actions"></th>
+  </tr>`;
+  if (!rows.length) {
+    tbody.innerHTML = emptyRow(
+      8,
+      state.scoreLoading ? "Đang lấy điểm tối ưu từ Google Ads..." : "Không có tài khoản phù hợp."
+    );
+    return;
+  }
+  tbody.innerHTML = rows
+    .map((row) => {
+      const tone = scoreTone(row.score);
+      const worst = lowestCampaign(row);
+      const camps = row.campaigns || [];
+      const campRed = camps.filter((c) => hasScore(c.score) && c.score < SCORE_DANGER).length;
+      const campYellow = camps.filter((c) => hasScore(c.score) && c.score >= SCORE_DANGER && c.score < SCORE_WARN).length;
+      return `<tr class="${tone === "danger" ? "row-danger" : tone === "warn" ? "row-warn" : ""}" data-cid="${escapeHtml(row.customerId)}">
+        ${nameCell(row)}
+        <td class="cid-cell">${escapeHtml(formatCid(row.customerId))}</td>
+        <td>${row.error ? `<span class="badge danger" title="${escapeHtml(row.error)}">Lỗi tải</span>` : scoreCell(row.score)}</td>
+        <td class="camp-cell">${
+          worst
+            ? `<span class="badge ${scoreTone(worst.score)}">${formatScore(worst.score)}</span> <span title="${escapeHtml(worst.name)}">${escapeHtml(worst.name)}</span>`
+            : `<span class="muted-cell">—</span>`
+        }</td>
+        <td class="num">${campRed ? `<span class="badge danger">${campRed}</span>` : "0"}</td>
+        <td class="num">${campYellow ? `<span class="badge warn">${campYellow}</span>` : "0"}</td>
+        <td class="num">${formatNumber(camps.length)}</td>
+        ${actionsCell(row)}
+      </tr>`;
+    })
+    .join("");
+  bindRowActions(tbody, rows);
+}
+
+/* ---------- Điều hướng ---------- */
+
+function pageStatusText() {
+  if (state.page === "score") {
+    if (state.scoreLoading) return "Đang lấy điểm tối ưu từ Google Ads...";
+    const red = state.scoreRows.filter((row) => scoreTone(row.score) === "danger").length;
+    return `${state.scoreRows.length} tài khoản • ${red} tài khoản dưới ${SCORE_DANGER}% (đưa lên đầu)`;
+  }
+  if (state.overviewLoading && !state.overviewLoaded) return "Đang tải chỉ số và ngân sách còn lại...";
+  if (state.page === "follow") {
+    return `${followRows().length} dự án • ưu tiên: sắp hết ngân sách → điểm đỏ → điểm vàng`;
+  }
+  const low = state.overviewRows.filter(isLowRunway).length;
+  return low
+    ? `${state.overviewRows.length} tài khoản • ${low} tài khoản còn dưới ${LOW_RUNWAY_DAYS} ngày (đưa lên đầu)`
+    : `${state.overviewRows.length} tài khoản`;
+}
+
+function renderPage() {
+  renderNav();
+  if (state.view !== "list") return;
+  const noAccounts =
+    state.overviewLoaded && !state.overviewRows.length && !(state.settings?.accounts || []).length;
+  els.emptyMain.classList.toggle("hidden", !noAccounts);
+  els.overview.classList.toggle("hidden", noAccounts);
+  if (noAccounts) return;
+  if (state.page === "follow") renderFollowPage();
+  else if (state.page === "score") renderScorePage();
+  else renderBudgetPage();
+  els.overviewStatus.textContent = pageStatusText();
+}
+
+function showList(page = state.page) {
+  const changed = page !== state.page;
+  state.page = page;
+  state.view = "list";
+  state.selectedCid = null;
+  els.detail.classList.add("hidden");
+  els.backOverview.classList.add("hidden");
+  els.renameBtn.classList.add("hidden");
+  els.followBtn.classList.add("hidden");
+  els.accountName.textContent = PAGES[page].title;
+  els.accountCid.textContent = PAGES[page].subtitle;
+  if (changed) {
+    state.listFilter = "";
+    els.listSearch.value = "";
+  }
+  renderPage();
+  if ((page === "score" || page === "follow") && !state.scoreLoaded && !state.scoreLoading) loadScores();
+}
+
+async function toggleFollow(row) {
+  if (!row?.customerId) return;
+  const follow = !isFollowed(row.customerId);
+  try {
+    state.settings = await api.setAccountFollow({
+      customerId: row.customerId,
+      follow,
+      name: googleName(row),
+      mccId: row.mccId || "",
+    });
+    showToast(follow ? `Đã thêm ${displayName(row)} vào theo dõi sát` : `Đã bỏ theo dõi sát ${displayName(row)}`);
+    renderPage();
+    if (state.view === "detail") renderFollowButton();
+  } catch (err) {
+    showToast(err.message || "Không lưu được trạng thái theo dõi.", true);
+  }
+}
+
+function renderFollowButton() {
+  const on = isFollowed(state.selectedCid);
+  els.followBtn.textContent = on ? "★ Đang theo dõi sát" : "☆ Theo dõi sát";
+  els.followBtn.classList.toggle("on", on);
 }
 
 let aliasTarget = null;
@@ -381,8 +656,7 @@ async function saveAlias(alias) {
 }
 
 function refreshNames() {
-  renderAccounts();
-  if (state.view === "overview" && state.overviewRows.length) renderOverviewTable(state.overviewRows);
+  renderPage();
   if (state.view === "detail" && state.selectedCid) {
     const acc = currentAccount();
     els.accountName.textContent = displayName(acc || { customerId: state.selectedCid });
@@ -395,53 +669,72 @@ async function unwatchAccount(customerId, name) {
   try {
     state.settings = await api.removeAccount(customerId);
     showToast(`Đã xóa ${formatCid(customerId)} trên Railway`);
-    if (state.selectedCid === customerId) state.selectedCid = null;
-    await showOverview();
+    state.scoreRows = state.scoreRows.filter((row) => row.customerId !== customerId);
+    delete state.scoreByCid[customerId];
+    showList();
+    await loadOverview();
   } catch (err) {
     showToast(err.message || "Không xóa được tài khoản.", true);
   }
 }
 
-async function showOverview() {
-  showOverviewScreen();
-  await loadOverview();
-}
-
 let loadSeq = 0;
+let overviewSeq = 0;
+let scoreSeq = 0;
 
 function isStaleLoad(seq, view, cid = null) {
   return seq !== loadSeq || state.view !== view || (cid != null && state.selectedCid !== cid);
 }
 
 async function loadOverview() {
-  showOverviewScreen();
-  const seq = ++loadSeq;
-  state.loading = true;
-  els.overviewStatus.textContent = "Đang tải chỉ số và ngân sách còn lại...";
+  const seq = ++overviewSeq;
+  state.overviewLoading = true;
+  if (state.view === "list") els.overviewStatus.textContent = "Đang tải chỉ số và ngân sách còn lại...";
   try {
     const data = await api.fetchOverview(toApiParams(state.date));
-    if (isStaleLoad(seq, "overview")) return;
-    const rows = sortOverviewRows(Array.isArray(data?.rows) ? data.rows : []);
-    state.overviewRows = rows;
-    state.budgetByCid = Object.fromEntries(rows.map((row) => [row.customerId, row]));
-    renderOverviewKpis(rows);
-    renderOverviewTable(rows);
-    renderAccounts();
-    const low = rows.filter(isLowRunway).length;
-    els.overviewStatus.textContent = low
-      ? `${rows.length} tài khoản • ${low} tài khoản còn dưới ${LOW_RUNWAY_DAYS} ngày (đưa lên đầu)`
-      : `${rows.length} tài khoản`;
-    if (!rows.length) {
-      els.overview.classList.add("hidden");
-      els.emptyMain.classList.remove("hidden");
-    }
+    if (seq !== overviewSeq) return;
+    state.overviewRows = Array.isArray(data?.rows) ? data.rows : [];
+    state.budgetByCid = Object.fromEntries(state.overviewRows.map((row) => [row.customerId, row]));
+    state.overviewLoaded = true;
+    state.overviewLoading = false;
+    renderPage();
+    if (!state.scoreLoaded && !state.scoreLoading) loadScores();
   } catch (err) {
-    if (isStaleLoad(seq, "overview")) return;
-    els.overviewStatus.textContent = err.message || "Không tải được trang tổng quan.";
-    showToast(err.message || "Không tải được trang tổng quan.", true);
-  } finally {
-    state.loading = false;
+    if (seq !== overviewSeq) return;
+    state.overviewLoading = false;
+    const msg = err.message || "Không tải được dữ liệu ngân sách.";
+    if (state.view === "list") els.overviewStatus.textContent = msg;
+    showToast(msg, true);
   }
+}
+
+async function loadScores() {
+  const seq = ++scoreSeq;
+  state.scoreLoading = true;
+  if (state.view === "list" && state.page !== "budget") renderPage();
+  try {
+    const data = await api.fetchOptimizationScores();
+    if (seq !== scoreSeq) return;
+    state.scoreRows = Array.isArray(data?.rows) ? data.rows : [];
+    state.scoreByCid = Object.fromEntries(state.scoreRows.map((row) => [row.customerId, row]));
+    state.scoreLoaded = true;
+  } catch (err) {
+    if (seq !== scoreSeq) return;
+    showToast(err.message || "Không lấy được điểm tối ưu.", true);
+  } finally {
+    if (seq === scoreSeq) {
+      state.scoreLoading = false;
+      renderPage();
+      if (state.view === "detail") renderDetailSubtitle();
+    }
+  }
+}
+
+function renderDetailSubtitle() {
+  const score = state.scoreByCid[state.selectedCid]?.score;
+  els.accountCid.innerHTML = `${escapeHtml(formatCid(state.selectedCid))}${
+    hasScore(score) ? ` • Điểm tối ưu <span class="badge ${scoreTone(score)}">${formatScore(score)}</span>` : ""
+  }`;
 }
 
 function currentAccount() {
@@ -596,7 +889,9 @@ function colIsNum(key) {
 }
 
 async function selectAccount(customerId) {
-  const fromOverview = state.overviewRows.find((row) => row.customerId === customerId);
+  const fromOverview =
+    state.overviewRows.find((row) => row.customerId === customerId) ||
+    state.scoreRows.find((row) => row.customerId === customerId);
   if (fromOverview && !(state.settings?.accounts || []).some((row) => row.customerId === customerId)) {
     state.settings = await api.upsertAccount({
       customerId,
@@ -612,13 +907,16 @@ async function selectAccount(customerId) {
   els.detail.classList.remove("hidden");
   els.backOverview.classList.remove("hidden");
   els.renameBtn.classList.remove("hidden");
+  els.followBtn.classList.remove("hidden");
+  els.backOverview.textContent = `← ${PAGES[state.page].title}`;
   els.accountName.textContent = acc?.alias || acc?.name || "Đang tải tên tài khoản...";
-  els.accountCid.textContent = formatCid(customerId);
+  renderDetailSubtitle();
+  renderFollowButton();
   els.autoDismiss.checked = Boolean(acc?.autoDismissRecommendations);
   els.dismissStatus.textContent = acc?.autoDismissRecommendations
     ? "Đã bật quét hàng ngày lúc 07:00 trên Railway."
     : "";
-  renderAccounts();
+  renderNav();
   refreshAutoDismissStatus();
   await loadAll();
 }
@@ -684,7 +982,6 @@ async function loadAll() {
       const acc = currentAccount();
       if (acc && acc.name !== kpi.customer_name) {
         state.settings = await api.renameAccount(state.selectedCid, kpi.customer_name);
-        renderAccounts();
       }
       els.accountName.textContent = currentAccount()?.alias || kpi.customer_name;
     }
@@ -720,8 +1017,8 @@ function showApp(settings) {
   state.settings = settings;
   els.setup.classList.add("hidden");
   els.app.classList.remove("hidden");
-  renderAccounts();
-  showOverview();
+  showList("budget");
+  loadOverview();
 }
 
 function showSetup(settings) {
@@ -744,13 +1041,23 @@ els.addForm.addEventListener("submit", async (ev) => {
     els.addError.textContent = "";
     const added = state.settings.accounts.at(-1);
     showToast(`Đã thêm ${formatCid(added.customerId)}`);
-    await showOverview();
+    showList();
+    await loadOverview();
+    loadScores();
   } catch (err) {
     els.addError.textContent = err.message || "Không thêm được tài khoản.";
   }
 });
 
-els.accountSearch.addEventListener("input", renderAccounts);
+els.sideNav.addEventListener("click", (ev) => {
+  const btn = ev.target.closest("[data-page]");
+  if (!btn) return;
+  showList(btn.dataset.page);
+});
+els.listSearch.addEventListener("input", () => {
+  state.listFilter = els.listSearch.value;
+  renderPage();
+});
 els.tableSearch.addEventListener("input", () => {
   state.filter = els.tableSearch.value;
   renderTable();
@@ -782,10 +1089,20 @@ els.autoDismiss.addEventListener("change", async () => {
 });
 
 els.refreshBtn.addEventListener("click", () => {
-  if (state.view === "detail" && state.selectedCid) loadAll();
-  else showOverview();
+  if (state.view === "detail" && state.selectedCid) {
+    loadAll();
+    return;
+  }
+  if (state.page !== "score") loadOverview();
+  if (state.page !== "budget") loadScores();
 });
-els.backOverview.addEventListener("click", () => showOverview());
+els.backOverview.addEventListener("click", () => showList());
+els.followBtn.addEventListener("click", () => {
+  const acc =
+    currentAccount() ||
+    state.overviewRows.find((row) => row.customerId === state.selectedCid) || { customerId: state.selectedCid };
+  toggleFollow(acc);
+});
 els.renameBtn.addEventListener("click", () => {
   const acc = currentAccount() || state.overviewRows.find((row) => row.customerId === state.selectedCid);
   openAliasEditor(acc || { customerId: state.selectedCid, name: state.kpis?.customer_name || "" });
@@ -818,7 +1135,10 @@ els.settingsSave.addEventListener("click", async () => {
     els.settingsStatus.textContent = "Đã lưu.";
     closeSettings();
     if (state.view === "detail" && state.selectedCid) loadAll();
-    else showOverview();
+    else {
+      loadOverview();
+      loadScores();
+    }
   } catch (err) {
     els.settingsStatus.className = "form-error";
     els.settingsStatus.textContent = err.message;
@@ -891,7 +1211,7 @@ window.__adsDatePicker = new DatePicker(document.getElementById("date-picker-roo
   onChange(next) {
     state.date = next;
     if (state.view === "detail" && state.selectedCid) loadAll();
-    else showOverview();
+    else loadOverview();
   },
 });
 state.date = window.__adsDatePicker.getValue();

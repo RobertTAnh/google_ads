@@ -303,6 +303,108 @@ class AddNegativeKeywordsResult:
     resource_names: Tuple[str, ...]
 
 
+# Header Structured Snippet hợp lệ (EN + VI). Key = chuẩn hóa không dấu/khoảng trắng.
+# Nguồn: https://developers.google.com/google-ads/api/data/structured-snippet-headers
+_STRUCTURED_SNIPPET_HEADERS: Dict[str, Tuple[str, ...]] = {
+    "brands": ("Brands", "Thương hiệu"),
+    "amenities": ("Amenities", "Tiện nghi"),
+    "styles": ("Styles", "Kiểu"),
+    "types": ("Types", "Loại"),
+    "destinations": ("Destinations", "Điểm đến"),
+    "service catalog": ("Service catalog", "Dịch vụ"),
+    "services": ("Service catalog", "Dịch vụ"),
+    "service_catalog": ("Service catalog", "Dịch vụ"),
+    "courses": ("Courses", "Khóa học"),
+    "neighborhoods": ("Neighborhoods", "Vùng lân cận"),
+    "shows": ("Shows", "Chương trình"),
+    "insurance coverage": ("Insurance coverage", "Phạm vi bảo hiểm"),
+    "insurance_coverage": ("Insurance coverage", "Phạm vi bảo hiểm"),
+    "degree programs": ("Degree programs", "Cấp bằng"),
+    "degree_programs": ("Degree programs", "Cấp bằng"),
+    "featured hotels": ("Featured hotels", "Khách sạn nổi bật"),
+    "featured_hotels": ("Featured hotels", "Khách sạn nổi bật"),
+    "models": ("Models", "Model"),
+}
+# Lookup ngược: chuỗi header chính xác (case-sensitive) → chính nó
+_STRUCTURED_SNIPPET_HEADER_EXACT: Dict[str, str] = {}
+for _canon_en, _canon_vi in {
+    ("Brands", "Thương hiệu"),
+    ("Amenities", "Tiện nghi"),
+    ("Styles", "Kiểu"),
+    ("Types", "Loại"),
+    ("Destinations", "Điểm đến"),
+    ("Service catalog", "Dịch vụ"),
+    ("Courses", "Khóa học"),
+    ("Neighborhoods", "Vùng lân cận"),
+    ("Shows", "Chương trình"),
+    ("Insurance coverage", "Phạm vi bảo hiểm"),
+    ("Degree programs", "Cấp bằng"),
+    ("Featured hotels", "Khách sạn nổi bật"),
+    ("Models", "Model"),
+}:
+    _STRUCTURED_SNIPPET_HEADER_EXACT[_canon_en] = _canon_en
+    _STRUCTURED_SNIPPET_HEADER_EXACT[_canon_vi] = _canon_vi
+
+
+def normalize_structured_snippet_header(raw: str, *, prefer_locale: str = "vi") -> str:
+    """
+    Chuẩn hóa header Structured Snippet về đúng chuỗi Google chấp nhận.
+    prefer_locale: 'vi' → dùng bản Việt nếu có (vd Dịch vụ); 'en' → Service catalog.
+    """
+    text = str(raw or "").strip()
+    if not text:
+        raise GoogleAdsHelperError("Thiếu header Structured Snippet.")
+    if text in _STRUCTURED_SNIPPET_HEADER_EXACT:
+        return _STRUCTURED_SNIPPET_HEADER_EXACT[text]
+    key = text.lower().replace("-", " ").replace("_", " ")
+    key = " ".join(key.split())
+    # alias không dấu / snake
+    aliases = {
+        "dich vu": "service catalog",
+        "thuong hieu": "brands",
+        "tien nghi": "amenities",
+        "kieu": "styles",
+        "loai": "types",
+        "diem den": "destinations",
+        "khoa hoc": "courses",
+        "vung lan can": "neighborhoods",
+        "chuong trinh": "shows",
+        "pham vi bao hiem": "insurance coverage",
+        "cap bang": "degree programs",
+        "khach san noi bat": "featured hotels",
+    }
+    key = aliases.get(key, key.replace(" ", " "))
+    # snake → space
+    key2 = key.replace("_", " ")
+    pair = _STRUCTURED_SNIPPET_HEADERS.get(key) or _STRUCTURED_SNIPPET_HEADERS.get(key2)
+    if not pair:
+        # thử match không phân biệt hoa thường với exact list
+        for exact in _STRUCTURED_SNIPPET_HEADER_EXACT:
+            if exact.lower() == text.lower():
+                return exact
+        allowed = ", ".join(sorted({en for en, _vi in {
+            ("Brands", "Thương hiệu"),
+            ("Amenities", "Tiện nghi"),
+            ("Styles", "Kiểu"),
+            ("Types", "Loại"),
+            ("Destinations", "Điểm đến"),
+            ("Service catalog", "Dịch vụ"),
+            ("Courses", "Khóa học"),
+            ("Neighborhoods", "Vùng lân cận"),
+            ("Shows", "Chương trình"),
+            ("Insurance coverage", "Phạm vi bảo hiểm"),
+            ("Degree programs", "Cấp bằng"),
+            ("Featured hotels", "Khách sạn nổi bật"),
+            ("Models", "Model"),
+        }}))
+        raise GoogleAdsHelperError(
+            f"Header Structured Snippet không hợp lệ: {text!r}. "
+            f"Dùng đúng chuỗi Google (EN hoặc VI), ví dụ: {allowed}."
+        )
+    en, vi = pair
+    return vi if str(prefer_locale or "vi").lower().startswith("vi") else en
+
+
 @dataclass(frozen=True)
 class AddCampaignExtensionsResult:
     """Kết quả gắn extension (asset) lên customer / campaign / ad group."""
@@ -313,6 +415,7 @@ class AddCampaignExtensionsResult:
     ad_group_id: str
     sitelink_count: int
     callout_count: int
+    structured_snippet_count: int
     call_added: bool
     asset_resource_names: Tuple[str, ...]
     asset_link_resource_names: Tuple[str, ...]
@@ -1997,6 +2100,48 @@ def add_negative_keywords(
     )
 
 
+def parse_structured_snippet_specs(
+    raw: Optional[Iterable[Any]],
+    *,
+    prefer_locale: str = "vi",
+) -> List[Dict[str, Any]]:
+    """
+    Chuẩn hóa danh sách Structured Snippet.
+    Mỗi phần tử: {header, values: [str,...]} — values 3–10 mục, mỗi mục 1–25 ký tự.
+    """
+    out: List[Dict[str, Any]] = []
+    for item in raw or []:
+        if not isinstance(item, dict):
+            continue
+        header_raw = str(
+            item.get("header", "") or item.get("header_type", "") or item.get("type", "") or ""
+        ).strip()
+        if not header_raw:
+            continue
+        values_raw = item.get("values") or item.get("value") or item.get("snippets") or []
+        if isinstance(values_raw, str):
+            values_raw = [p.strip() for p in values_raw.replace("\n", ",").split(",") if p.strip()]
+        values: List[str] = []
+        for v in values_raw:
+            text = str(v or "").strip()
+            if not text:
+                continue
+            if len(text) > 25:
+                raise GoogleAdsHelperError(
+                    f"Giá trị Structured Snippet vượt 25 ký tự: {text!r} ({len(text)} ký tự)."
+                )
+            values.append(text)
+        if len(values) < 3:
+            raise GoogleAdsHelperError(
+                f"Structured Snippet header={header_raw!r} cần ít nhất 3 giá trị (hiện {len(values)})."
+            )
+        if len(values) > 10:
+            values = values[:10]
+        header = normalize_structured_snippet_header(header_raw, prefer_locale=prefer_locale)
+        out.append({"header": header, "values": values})
+    return out
+
+
 def add_campaign_extensions(
     client: GoogleAdsClient,
     customer_id: str,
@@ -2006,15 +2151,20 @@ def add_campaign_extensions(
     ad_group_id: Optional[str] = None,
     sitelinks: Optional[Iterable[Dict[str, str]]] = None,
     callouts: Optional[Iterable[str]] = None,
+    structured_snippets: Optional[Iterable[Dict[str, Any]]] = None,
     phone_number: str = "",
     phone_country_code: str = "VN",
+    snippet_locale: str = "vi",
 ) -> AddCampaignExtensionsResult:
     """
-    Gắn extension text: Sitelink, Callout, Call.
+    Gắn extension text: Sitelink, Callout, Call, Structured Snippet.
     level: customer | campaign | ad_group
     - customer: CustomerAsset (toàn tài khoản)
     - campaign: CampaignAsset (cần campaign_id)
     - ad_group: AdGroupAsset (cần ad_group_id; campaign_id tuỳ chọn)
+
+    structured_snippets: [{header: \"Dịch vụ\"|\"Service catalog\"|..., values: [str, ...]}]
+    — mỗi snippet cần 3–10 values, mỗi value ≤ 25 ký tự.
     """
     cid = normalize_google_ads_customer_id(customer_id)
     if not cid:
@@ -2050,12 +2200,15 @@ def add_campaign_extensions(
             )
 
     callout_texts = [str(x).strip() for x in (callouts or []) if str(x).strip()]
+    snippet_specs = parse_structured_snippet_specs(
+        structured_snippets, prefer_locale=snippet_locale or "vi"
+    )
     phone = str(phone_number or "").strip()
     country = str(phone_country_code or "VN").strip().upper() or "VN"
 
-    if not sitelink_specs and not callout_texts and not phone:
+    if not sitelink_specs and not callout_texts and not snippet_specs and not phone:
         raise GoogleAdsHelperError(
-            "Cần ít nhất một trong: sitelinks, callouts, phone_number (call extension)."
+            "Cần ít nhất một trong: sitelinks, callouts, structured_snippets, phone_number."
         )
 
     asset_service = client.get_service("AssetService")
@@ -2130,6 +2283,18 @@ def add_campaign_extensions(
             asset_resource_names.append(asset_rn)
             _link_asset(asset_rn, field_enum.CALLOUT)
 
+        for spec in snippet_specs:
+            op = client.get_type("AssetOperation")
+            asset = op.create
+            sn = asset.structured_snippet_asset
+            sn.header = spec["header"]
+            for value in spec["values"]:
+                sn.values.append(value)
+            resp = asset_service.mutate_assets(customer_id=cid, operations=[op])
+            asset_rn = resp.results[0].resource_name
+            asset_resource_names.append(asset_rn)
+            _link_asset(asset_rn, field_enum.STRUCTURED_SNIPPET)
+
         call_added = False
         if phone:
             op = client.get_type("AssetOperation")
@@ -2156,6 +2321,7 @@ def add_campaign_extensions(
         ad_group_id=ag_id if ag_id.isdigit() else "",
         sitelink_count=len(sitelink_specs),
         callout_count=len(callout_texts[:20]),
+        structured_snippet_count=len(snippet_specs),
         call_added=call_added,
         asset_resource_names=tuple(asset_resource_names),
         asset_link_resource_names=link_tuple,

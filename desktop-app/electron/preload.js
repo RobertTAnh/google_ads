@@ -16,7 +16,9 @@ contextBridge.exposeInMainWorld("adsDesk", {
     ipcRenderer.invoke("list-recommendation-auto-dismiss", { customerId }),
   dismissRecommendations: (customerId, opts) =>
     ipcRenderer.invoke("dismiss-recommendations", { customerId, ...(opts || {}) }),
+  setAccountFollow: (row) => ipcRenderer.invoke("set-account-follow", row),
   fetchOverview: (dateFilter) => ipcRenderer.invoke("fetch-overview", { dateFilter }),
+  fetchOptimizationScores: () => ipcRenderer.invoke("fetch-optimization-scores"),
   fetchMetrics: (kind, customerId, dateFilter) =>
     ipcRenderer.invoke("fetch-metrics", { kind, customerId, dateFilter }),
 });

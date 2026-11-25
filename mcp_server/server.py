@@ -35,7 +35,7 @@ mcp = FastMCP(
         "Search terms Search: ads_search_term_performance; PMax: ads_pmax_search_term_insights. "
         "Tạo campaign mới (mutate): ads_create_campaign (SEARCH hoặc PERFORMANCE_MAX; mặc định PAUSED). "
         "Thêm negative keywords: ads_add_negative_keywords. "
-        "Thêm extensions (sitelink/callout/call) mọi cấp: ads_add_campaign_extensions (level=customer|campaign|ad_group). "
+        "Thêm extensions (sitelink/callout/call/structured snippet) mọi cấp: ads_add_campaign_extensions (level=customer|campaign|ad_group). "
         "Thêm ad group Search vào campaign có sẵn: ads_add_ad_group. "
         "Cập nhật RSA: ads_update_responsive_search_ad. "
         "Cập nhật ad group: ads_update_ad_group. "
@@ -581,12 +581,14 @@ def ads_add_campaign_extensions(
     sitelinks_json: str = "",
     callouts: str = "",
     callouts_json: str = "",
+    structured_snippets_json: str = "",
+    snippet_locale: str = "vi",
     phone_number: str = "",
     phone_country_code: str = "VN",
     payload_json: str = "",
 ) -> str:
     """
-    Gắn extension Sitelink / Callout / Call ở mọi cấp:
+    Gắn extension Sitelink / Callout / Call / Structured Snippet ở mọi cấp:
     - level=customer (account): toàn tài khoản — không cần campaign_id
     - level=campaign: cần campaign_id
     - level=ad_group: cần ad_group_id (gắn đúng 1 nhóm quảng cáo)
@@ -594,6 +596,9 @@ def ads_add_campaign_extensions(
     sitelinks_json: [{\"link_text\":\"...\",\"final_url\":\"https://...\",\"description1\":\"?\",\"description2\":\"?\"}]
     callouts_json: [\"Chú thích 1\",\"Chú thích 2\"] (ưu tiên hơn callouts CSV).
     callouts: CSV cách nhau dấu phẩy (dễ cắt nhầm nếu text có dấu phẩy — nên dùng callouts_json).
+    structured_snippets_json: [{\"header\":\"Dịch vụ\",\"values\":[\"Mục 1\",\"Mục 2\",\"Mục 3\"]}]
+      — header EN/VI (vd Service catalog / Dịch vụ); values 3–10 mục, mỗi mục ≤ 25 ký tự.
+      snippet_locale=vi (mặc định) map alias → header tiếng Việt; =en → tiếng Anh.
     Hoặc payload_json (JSON đầy đủ).
     """
     if payload_json.strip():
@@ -608,6 +613,7 @@ def ads_add_campaign_extensions(
             "customer_id": customer_id,
             "level": (level or "campaign").strip().lower() or "campaign",
             "phone_country_code": phone_country_code or "VN",
+            "snippet_locale": (snippet_locale or "vi").strip() or "vi",
         }
         if mcc_id.strip():
             body["mcc_id"] = mcc_id.strip()
@@ -627,12 +633,22 @@ def ads_add_campaign_extensions(
                 return json.dumps({"ok": False, "error": f"callouts_json không hợp lệ: {e}"}, ensure_ascii=False)
         elif callouts.strip():
             body["callouts"] = [p.strip() for p in callouts.split(",") if p.strip()]
+        if structured_snippets_json.strip():
+            try:
+                body["structured_snippets"] = json.loads(structured_snippets_json)
+            except json.JSONDecodeError as e:
+                return json.dumps(
+                    {"ok": False, "error": f"structured_snippets_json không hợp lệ: {e}"},
+                    ensure_ascii=False,
+                )
         if phone_number.strip():
             body["phone_number"] = phone_number.strip()
     if "customer_id" not in body:
         body["customer_id"] = customer_id
     if not body.get("level"):
         body["level"] = (level or "campaign").strip().lower() or "campaign"
+    if not body.get("snippet_locale") and snippet_locale.strip():
+        body["snippet_locale"] = snippet_locale.strip()
     return _post("/mcp/v1/add_campaign_extensions", body)
 
 

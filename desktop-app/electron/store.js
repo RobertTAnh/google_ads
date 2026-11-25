@@ -101,6 +101,7 @@ function normalizeState(raw) {
           mccId: String(row?.mccId || "").replace(/\D/g, ""),
           addedAt: String(row?.addedAt || ""),
           autoDismissRecommendations: row?.autoDismissRecommendations === true,
+          follow: row?.follow === true,
         }))
         .filter((row) => row.customerId.length === 10)
     : [];

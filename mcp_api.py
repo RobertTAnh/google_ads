@@ -35,6 +35,7 @@ from google_ads_helper import (
     create_campaign_for_customer,
     generate_keyword_ideas,
     add_campaign_extensions,
+    parse_structured_snippet_specs,
     add_negative_keywords,
     add_search_ad_group_to_campaign,
     add_keywords_to_ad_group,
@@ -1552,7 +1553,7 @@ def register_mcp_routes(
 
     @bp.post("/add_campaign_extensions")
     def add_campaign_extensions_route():
-        """Gắn Sitelink, Callout, Call ở cấp customer / campaign / ad_group."""
+        """Gắn Sitelink, Callout, Call, Structured Snippet ở cấp customer / campaign / ad_group."""
         err = _mcp_auth_error_response()
         if err:
             return err
@@ -1604,6 +1605,33 @@ def register_mcp_routes(
             elif isinstance(raw_co, list):
                 callouts = _parse_string_list(raw_co)
 
+        snippet_locale = str(
+            body.get("snippet_locale", "") or body.get("structured_snippet_locale", "") or "vi"
+        ).strip() or "vi"
+
+        structured_snippets_raw = body.get("structured_snippets")
+        if structured_snippets_raw is None and body.get("structured_snippets_json"):
+            raw_sn = body.get("structured_snippets_json")
+            if isinstance(raw_sn, str) and raw_sn.strip():
+                try:
+                    structured_snippets_raw = json.loads(raw_sn)
+                except json.JSONDecodeError as e:
+                    return jsonify(
+                        {"ok": False, "error": f"structured_snippets_json không hợp lệ: {e}"}
+                    ), 400
+            elif isinstance(raw_sn, list):
+                structured_snippets_raw = raw_sn
+        # Cho phép 1 object thay vì list
+        if isinstance(structured_snippets_raw, dict):
+            structured_snippets_raw = [structured_snippets_raw]
+
+        try:
+            structured_snippets = parse_structured_snippet_specs(
+                structured_snippets_raw, prefer_locale=snippet_locale
+            )
+        except GoogleAdsHelperError as e:
+            return jsonify({"ok": False, "error": str(e)}), 400
+
         phone_number = ""
         phone_country_code = "VN"
         call_raw = body.get("call") or body.get("phone")
@@ -1617,11 +1645,14 @@ def register_mcp_routes(
         if body.get("phone_country_code"):
             phone_country_code = str(body.get("phone_country_code") or "VN").strip()
 
-        if not sitelinks and not callouts and not phone_number:
+        if not sitelinks and not callouts and not structured_snippets and not phone_number:
             return jsonify(
                 {
                     "ok": False,
-                    "error": "Cần ít nhất một trong: sitelinks, callouts, call/phone_number.",
+                    "error": (
+                        "Cần ít nhất một trong: sitelinks, callouts, "
+                        "structured_snippets, call/phone_number."
+                    ),
                 }
             ), 400
 
@@ -1635,8 +1666,10 @@ def register_mcp_routes(
                 ad_group_id=ad_group_id or None,
                 sitelinks=sitelinks,
                 callouts=callouts,
+                structured_snippets=structured_snippets,
                 phone_number=phone_number,
                 phone_country_code=phone_country_code,
+                snippet_locale=snippet_locale,
             )
             return jsonify(
                 {
@@ -1646,7 +1679,9 @@ def register_mcp_routes(
                     "customer_id": cid,
                     "note": (
                         "level=customer → CustomerAsset; campaign → CampaignAsset; "
-                        "ad_group → AdGroupAsset. Callout dùng field callout_text."
+                        "ad_group → AdGroupAsset. Callout dùng callout_text. "
+                        "Structured Snippet: header EN/VI (vd Dịch vụ / Service catalog), "
+                        "values 3–10 mục, mỗi mục ≤ 25 ký tự."
                     ),
                     "result": asdict(result),
                 }

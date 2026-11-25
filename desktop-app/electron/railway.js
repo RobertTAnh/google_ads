@@ -236,6 +236,14 @@ async function budgetRunway(settings, customerId, mccId = "") {
   });
 }
 
+async function optimizationScore(settings, customerId, mccId = "") {
+  return mcpGet(settings, "/mcp/v1/optimization_score", {
+    customer_id: customerId,
+    mcc_id: mccId,
+    include_paused: "false",
+  });
+}
+
 async function listRecommendations(settings, customerId, mccId = "") {
   return mcpGet(settings, "/mcp/v1/recommendations", {
     customer_id: customerId,
@@ -280,6 +288,7 @@ module.exports = {
   addBudgetAlert,
   deleteBudgetAlert,
   budgetRunway,
+  optimizationScore,
   listRecommendations,
   dismissRecommendations,
   listRecommendationAutoDismiss,
