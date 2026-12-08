@@ -2565,11 +2565,12 @@ def add_search_ad_group_to_campaign(
     *,
     ad_group_name: str,
     final_url: str,
-    headlines: Iterable[str],
-    descriptions: Iterable[str],
+    headlines: Iterable[Any],
+    descriptions: Iterable[Any],
     keywords: Iterable[Dict[str, str]],
     default_cpc: Optional[float] = None,
     enable_ad_group: bool = True,
+    pin_headline_count: int = 0,
 ) -> AddAdGroupResult:
     """
     Thêm ad group Search (+ keywords + RSA) vào campaign Search đã có.
@@ -2588,8 +2589,8 @@ def add_search_ad_group_to_campaign(
     if not url:
         raise GoogleAdsHelperError("final_url là bắt buộc.")
 
-    hlist = [str(x).strip() for x in headlines if str(x).strip()]
-    dlist = [str(x).strip() for x in descriptions if str(x).strip()]
+    hlist = _normalize_rsa_items(headlines)
+    dlist = _normalize_rsa_items(descriptions)
     if len(hlist) < 3:
         raise GoogleAdsHelperError("Cần ít nhất 3 headlines cho Responsive Search Ad.")
     if len(dlist) < 2:
@@ -2687,14 +2688,13 @@ def add_search_ad_group_to_campaign(
         ad = aga.ad
         ad.final_urls.append(url)
         rsa = ad.responsive_search_ad
-        for text in hlist[:15]:
-            asset = client.get_type("AdTextAsset")
-            asset.text = _sanitize_rsa_text(text, 30)
-            rsa.headlines.append(asset)
-        for text in dlist[:4]:
-            asset = client.get_type("AdTextAsset")
-            asset.text = _sanitize_rsa_text(text, 90)
-            rsa.descriptions.append(asset)
+        pin_n = max(0, int(pin_headline_count or 0))
+        rsa.headlines.extend(
+            _build_rsa_text_assets(client, hlist[:15], max_len=30, is_headline=True, pin_first_n_to_pos1=pin_n)
+        )
+        rsa.descriptions.extend(
+            _build_rsa_text_assets(client, dlist[:4], max_len=90, is_headline=False)
+        )
         ad_response = ad_group_ad_service.mutate_ad_group_ads(customer_id=cid, operations=[ad_group_ad_op])
         ad_resource_name = ad_response.results[0].resource_name
     except GoogleAdsException as ex:
@@ -2736,14 +2736,71 @@ def _sanitize_rsa_text(text: str, max_len: int) -> str:
     return s[:max_len].rstrip()
 
 
-def _build_rsa_text_assets(client: GoogleAdsClient, texts: Iterable[str], *, max_len: int) -> List[Any]:
+def _normalize_rsa_items(items: Optional[Iterable[Any]]) -> List[Any]:
+    """Chuẩn hóa danh sách headline/description (hỗ trợ cả str và dict {text, pin/pinned_field})."""
     out: List[Any] = []
-    for text in texts:
-        s = _sanitize_rsa_text(text, max_len)
+    for item in items or []:
+        if isinstance(item, dict):
+            txt = str(item.get("text", "") or "").strip()
+            if not txt:
+                continue
+            cleaned = dict(item)
+            cleaned["text"] = txt
+            out.append(cleaned)
+        else:
+            s = str(item or "").strip()
+            if s:
+                out.append(s)
+    return out
+
+
+def _resolve_pinned_field_name(item: Any, idx: int, *, is_headline: bool, pin_first_n_to_pos1: int) -> str:
+    if isinstance(item, dict):
+        raw_pf = str(item.get("pinned_field", "") or "").strip().upper()
+        if raw_pf:
+            allowed = ("HEADLINE_1", "HEADLINE_2", "HEADLINE_3") if is_headline else ("DESCRIPTION_1", "DESCRIPTION_2")
+            if raw_pf not in allowed:
+                raise GoogleAdsHelperError(f"pinned_field không hợp lệ: {raw_pf!r}. Hỗ trợ: {', '.join(allowed)}.")
+            return raw_pf
+        raw_pin = item.get("pin")
+        if raw_pin not in (None, "", 0, "0", False):
+            pos = int(raw_pin)
+            if is_headline:
+                if pos not in (1, 2, 3):
+                    raise GoogleAdsHelperError(f"pin headline chỉ hỗ trợ 1, 2 hoặc 3 (nhận {pos}).")
+                return f"HEADLINE_{pos}"
+            if pos not in (1, 2):
+                raise GoogleAdsHelperError(f"pin description chỉ hỗ trợ 1 hoặc 2 (nhận {pos}).")
+            return f"DESCRIPTION_{pos}"
+    if is_headline and pin_first_n_to_pos1 > 0 and idx < pin_first_n_to_pos1:
+        return "HEADLINE_1"
+    return ""
+
+
+def _build_rsa_text_assets(
+    client: GoogleAdsClient,
+    items: Iterable[Any],
+    *,
+    max_len: int,
+    is_headline: bool = True,
+    pin_first_n_to_pos1: int = 0,
+) -> List[Any]:
+    out: List[Any] = []
+    for idx, item in enumerate(items):
+        raw_text = item.get("text", "") if isinstance(item, dict) else item
+        s = _sanitize_rsa_text(str(raw_text or ""), max_len)
         if not s:
             continue
         asset = client.get_type("AdTextAsset")
         asset.text = s
+        pf_name = _resolve_pinned_field_name(
+            item,
+            idx,
+            is_headline=is_headline,
+            pin_first_n_to_pos1=pin_first_n_to_pos1,
+        )
+        if pf_name:
+            asset.pinned_field = _enum_member(client.enums.ServedAssetFieldTypeEnum, pf_name)
         out.append(asset)
     return out
 
@@ -2777,9 +2834,10 @@ def update_responsive_search_ad(
     ad_id: str,
     *,
     final_url: Optional[str] = None,
-    headlines: Optional[Iterable[str]] = None,
-    descriptions: Optional[Iterable[str]] = None,
+    headlines: Optional[Iterable[Any]] = None,
+    descriptions: Optional[Iterable[Any]] = None,
     status: Optional[str] = None,
+    pin_headline_count: int = 0,
 ) -> UpdateResponsiveSearchAdResult:
     """Cập nhật RSA: headlines/descriptions/final_url qua AdService.mutate_ads; status qua AdGroupAdService."""
     cid = normalize_google_ads_customer_id(customer_id)
@@ -2788,8 +2846,8 @@ def update_responsive_search_ad(
     if not cid or not ag_id.isdigit() or not aid.isdigit():
         raise GoogleAdsHelperError("customer_id, ad_group_id và ad_id hợp lệ là bắt buộc.")
 
-    hlist = [str(x).strip() for x in (headlines or []) if str(x).strip()]
-    dlist = [str(x).strip() for x in (descriptions or []) if str(x).strip()]
+    hlist = _normalize_rsa_items(headlines)
+    dlist = _normalize_rsa_items(descriptions)
     url = (final_url or "").strip()
 
     if not url and not hlist and not dlist and not status:
@@ -2838,12 +2896,19 @@ def update_responsive_search_ad(
             ad.final_urls.append(url)
             ad_mask_paths.append("final_urls")
         if hlist:
-            assets = _build_rsa_text_assets(client, hlist[:15], max_len=30)
+            pin_n = max(0, int(pin_headline_count or 0))
+            assets = _build_rsa_text_assets(
+                client,
+                hlist[:15],
+                max_len=30,
+                is_headline=True,
+                pin_first_n_to_pos1=pin_n,
+            )
             del ad.responsive_search_ad.headlines[:]
             ad.responsive_search_ad.headlines.extend(assets)
             ad_mask_paths.append("responsive_search_ad.headlines")
         if dlist:
-            assets = _build_rsa_text_assets(client, dlist[:4], max_len=90)
+            assets = _build_rsa_text_assets(client, dlist[:4], max_len=90, is_headline=False)
             del ad.responsive_search_ad.descriptions[:]
             ad.responsive_search_ad.descriptions.extend(assets)
             ad_mask_paths.append("responsive_search_ad.descriptions")
@@ -5213,8 +5278,8 @@ def create_search_campaign(
     campaign_name: str,
     daily_budget: float,
     final_url: str,
-    headlines: Iterable[str],
-    descriptions: Iterable[str],
+    headlines: Iterable[Any],
+    descriptions: Iterable[Any],
     keywords: Iterable[Dict[str, str]],
     ad_group_name: Optional[str] = None,
     target_cpa: Optional[float] = None,
@@ -5227,6 +5292,7 @@ def create_search_campaign(
     target_content_network: bool = False,
     positive_geo_target_type: str = "PRESENCE",
     ad_schedules: Optional[Any] = None,
+    pin_headline_count: int = 0,
 ) -> CreateCampaignResult:
     """
     Tạo Search campaign: budget + campaign (mặc định tắt Search Partners & chọn PRESENCE)
@@ -5247,8 +5313,8 @@ def create_search_campaign(
     if not url:
         raise GoogleAdsHelperError("final_url là bắt buộc cho Search campaign.")
 
-    hlist = [str(x).strip() for x in headlines if str(x).strip()]
-    dlist = [str(x).strip() for x in descriptions if str(x).strip()]
+    hlist = _normalize_rsa_items(headlines)
+    dlist = _normalize_rsa_items(descriptions)
     if len(hlist) < 3:
         raise GoogleAdsHelperError("Cần ít nhất 3 headlines cho Responsive Search Ad.")
     if len(dlist) < 2:
@@ -5419,14 +5485,13 @@ def create_search_campaign(
         ad = aga.ad
         ad.final_urls.append(url)
         rsa = ad.responsive_search_ad
-        for text in hlist[:15]:
-            asset = client.get_type("AdTextAsset")
-            asset.text = _sanitize_rsa_text(text, 30)
-            rsa.headlines.append(asset)
-        for text in dlist[:4]:
-            asset = client.get_type("AdTextAsset")
-            asset.text = _sanitize_rsa_text(text, 90)
-            rsa.descriptions.append(asset)
+        pin_n = max(0, int(pin_headline_count or 0))
+        rsa.headlines.extend(
+            _build_rsa_text_assets(client, hlist[:15], max_len=30, is_headline=True, pin_first_n_to_pos1=pin_n)
+        )
+        rsa.descriptions.extend(
+            _build_rsa_text_assets(client, dlist[:4], max_len=90, is_headline=False)
+        )
         ad_response = ad_group_ad_service.mutate_ad_group_ads(customer_id=cid, operations=[ad_group_ad_op])
         ad_resource_name = ad_response.results[0].resource_name
     except GoogleAdsException as ex:
@@ -5715,6 +5780,7 @@ def create_campaign_for_customer(
     target_content_network: bool = False,
     positive_geo_target_type: str = "PRESENCE",
     ad_schedules: Optional[Any] = None,
+    pin_headline_count: int = 0,
 ) -> CreateCampaignResult:
     """Router tạo campaign theo loại: SEARCH hoặc PERFORMANCE_MAX."""
     ctype = (campaign_type or "").strip().upper().replace("-", "_")
@@ -5739,6 +5805,7 @@ def create_campaign_for_customer(
             target_content_network=target_content_network,
             positive_geo_target_type=positive_geo_target_type,
             ad_schedules=ad_schedules,
+            pin_headline_count=pin_headline_count,
         )
     if ctype in ("PERFORMANCE_MAX", "PMAX", "PERFORMANCEMAX"):
         raw = create_performance_max_campaign_for_local_leads(

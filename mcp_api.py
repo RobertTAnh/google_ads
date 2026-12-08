@@ -1298,6 +1298,33 @@ def register_mcp_routes(
             return [p.strip() for p in raw.split(",") if p.strip()]
         return []
 
+    def _parse_rsa_text_items(raw: Any) -> list[Any]:
+        if isinstance(raw, list):
+            out: list[Any] = []
+            for item in raw:
+                if isinstance(item, dict):
+                    txt = str(item.get("text", "") or "").strip()
+                    if txt:
+                        cleaned = dict(item)
+                        cleaned["text"] = txt
+                        out.append(cleaned)
+                else:
+                    s = str(item or "").strip()
+                    if s:
+                        out.append(s)
+            return out
+        if isinstance(raw, str) and raw.strip():
+            return [p.strip() for p in raw.split(",") if p.strip()]
+        return []
+
+    def _parse_non_neg_int(raw: Any, default: int = 0) -> int:
+        if raw in (None, "", False):
+            return default
+        try:
+            return max(0, int(raw))
+        except (TypeError, ValueError) as e:
+            raise ValueError(f"pin_headline_count không hợp lệ: {raw!r}.") from e
+
     def _parse_keyword_specs(raw: Any) -> list[dict[str, str]]:
         if isinstance(raw, list):
             out: list[dict[str, str]] = []
@@ -1449,15 +1476,16 @@ def register_mcp_routes(
             "enable_campaign": enable_campaign,
             "final_url": str(body.get("final_url", "") or "").strip(),
             "ad_group_name": str(body.get("ad_group_name", "") or "").strip() or None,
-            "headlines": _parse_string_list(body.get("headlines")),
+            "headlines": _parse_rsa_text_items(body.get("headlines")),
             "long_headlines": _parse_string_list(body.get("long_headlines")),
-            "descriptions": _parse_string_list(body.get("descriptions")),
+            "descriptions": _parse_rsa_text_items(body.get("descriptions")),
             "keywords": _parse_keyword_specs(keywords_raw),
             "business_name": str(body.get("business_name", "") or "").strip() or "Local Service Business",
             "target_search_network": bool(target_search_network),
             "target_content_network": bool(target_content_network),
             "positive_geo_target_type": positive_geo_target_type,
             "ad_schedules": ad_schedules,
+            "pin_headline_count": _parse_non_neg_int(body.get("pin_headline_count"), 0),
         }
 
     @bp.post("/create_campaign")
@@ -1796,9 +1824,13 @@ def register_mcp_routes(
         campaign_id = "".join(ch for ch in str(body.get("campaign_id", "") or "") if ch.isdigit())
         ad_group_name = str(body.get("ad_group_name", "") or "").strip()
         final_url = str(body.get("final_url", "") or "").strip()
-        headlines = _parse_string_list(body.get("headlines"))
-        descriptions = _parse_string_list(body.get("descriptions"))
+        headlines = _parse_rsa_text_items(body.get("headlines"))
+        descriptions = _parse_rsa_text_items(body.get("descriptions"))
         keywords = _parse_keyword_specs(body.get("keywords"))
+        try:
+            pin_headline_count = _parse_non_neg_int(body.get("pin_headline_count"), 0)
+        except ValueError as e:
+            return jsonify({"ok": False, "error": str(e)}), 400
 
         default_cpc: float | None = None
         raw_cpc = body.get("default_cpc")
@@ -1837,6 +1869,7 @@ def register_mcp_routes(
                 keywords=keywords,
                 default_cpc=default_cpc,
                 enable_ad_group=enable_ad_group,
+                pin_headline_count=pin_headline_count,
             )
             return jsonify(
                 {
@@ -1873,9 +1906,13 @@ def register_mcp_routes(
         ad_group_id = "".join(ch for ch in str(body.get("ad_group_id", "") or "") if ch.isdigit())
         ad_id = "".join(ch for ch in str(body.get("ad_id", "") or "") if ch.isdigit())
         final_url = str(body.get("final_url", "") or "").strip()
-        headlines = _parse_string_list(body.get("headlines"))
-        descriptions = _parse_string_list(body.get("descriptions"))
+        headlines = _parse_rsa_text_items(body.get("headlines"))
+        descriptions = _parse_rsa_text_items(body.get("descriptions"))
         status = str(body.get("status", "") or "").strip().upper() or None
+        try:
+            pin_headline_count = _parse_non_neg_int(body.get("pin_headline_count"), 0)
+        except ValueError as e:
+            return jsonify({"ok": False, "error": str(e)}), 400
 
         if not ad_group_id or not ad_id:
             return jsonify({"ok": False, "error": "Thiếu ad_group_id hoặc ad_id."}), 400
@@ -1902,6 +1939,7 @@ def register_mcp_routes(
                 headlines=headlines or None,
                 descriptions=descriptions or None,
                 status=status,
+                pin_headline_count=pin_headline_count,
             )
             return jsonify(
                 {

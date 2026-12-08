@@ -459,6 +459,7 @@ def ads_create_campaign(
     target_content_network: bool = False,
     positive_geo_target_type: str = "PRESENCE",
     ad_schedules_json: str = "",
+    pin_headline_count: int = 0,
     payload_json: str = "",
 ) -> str:
     """
@@ -507,6 +508,7 @@ def ads_create_campaign(
             "target_search_network": target_search_network,
             "target_content_network": target_content_network,
             "positive_geo_target_type": (positive_geo_target_type or "PRESENCE").strip() or "PRESENCE",
+            "pin_headline_count": max(0, int(pin_headline_count or 0)),
         }
         if mcc_id.strip():
             body["mcc_id"] = mcc_id.strip()
@@ -723,6 +725,7 @@ def ads_add_ad_group(
     mcc_id: str = "",
     default_cpc: float = 0,
     enable_ad_group: bool = True,
+    pin_headline_count: int = 0,
     payload_json: str = "",
 ) -> str:
     """
@@ -754,6 +757,7 @@ def ads_add_ad_group(
             "descriptions": [p.strip() for p in descriptions.split(",") if p.strip()],
             "keywords": keywords,
             "enable_ad_group": enable_ad_group,
+            "pin_headline_count": max(0, int(pin_headline_count or 0)),
         }
         if mcc_id.strip():
             body["mcc_id"] = mcc_id.strip()
@@ -774,11 +778,14 @@ def ads_update_responsive_search_ad(
     headlines: str = "",
     descriptions: str = "",
     status: str = "",
+    pin_headline_count: int = 0,
     payload_json: str = "",
 ) -> str:
     """
-    Cập nhật Responsive Search Ad có sẵn (headlines, descriptions, final_url, status).
+    Cập nhật Responsive Search Ad có sẵn (headlines, descriptions, final_url, status, pin_headline_count).
     ad_id lấy từ ads_get_ad_performance. headlines/descriptions: cách nhau dấu phẩy (>=3 / >=2).
+    pin_headline_count > 0 sẽ ghim N tiêu đề đầu tiên vào Vị trí 1 (HEADLINE_1);
+    hoặc truyền payload_json với object {"text":"...","pin":1|2|3}.
     """
     if payload_json.strip():
         try:
@@ -803,6 +810,8 @@ def ads_update_responsive_search_ad(
             body["descriptions"] = [p.strip() for p in descriptions.split(",") if p.strip()]
         if status.strip():
             body["status"] = status.strip().upper()
+        if pin_headline_count and int(pin_headline_count) > 0:
+            body["pin_headline_count"] = int(pin_headline_count)
     if "customer_id" not in body:
         body["customer_id"] = customer_id
     return _post("/mcp/v1/update_responsive_search_ad", body)
@@ -839,6 +848,8 @@ def ads_update_ad_group(
             body["ad_group_name"] = ad_group_name.strip()
         if status.strip():
             body["status"] = status.strip().upper()
+        if pin_headline_count and int(pin_headline_count) > 0:
+            body["pin_headline_count"] = int(pin_headline_count)
         if default_cpc and float(default_cpc) > 0:
             body["default_cpc"] = float(default_cpc)
     if "customer_id" not in body:
@@ -982,6 +993,8 @@ def ads_update_campaign(
             body["campaign_name"] = campaign_name.strip()
         if status.strip():
             body["status"] = status.strip().upper()
+        if pin_headline_count and int(pin_headline_count) > 0:
+            body["pin_headline_count"] = int(pin_headline_count)
         if target_search_network.strip():
             body["target_search_network"] = target_search_network.strip()
         if target_content_network.strip():
