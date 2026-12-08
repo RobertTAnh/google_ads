@@ -1486,6 +1486,8 @@ def register_mcp_routes(
             "positive_geo_target_type": positive_geo_target_type,
             "ad_schedules": ad_schedules,
             "pin_headline_count": _parse_non_neg_int(body.get("pin_headline_count"), 0),
+            "path1": str(body.get("path1", "") or "").strip() or None,
+            "path2": str(body.get("path2", "") or "").strip() or None,
         }
 
     @bp.post("/create_campaign")
@@ -1831,6 +1833,8 @@ def register_mcp_routes(
             pin_headline_count = _parse_non_neg_int(body.get("pin_headline_count"), 0)
         except ValueError as e:
             return jsonify({"ok": False, "error": str(e)}), 400
+        path1 = str(body.get("path1", "") or "").strip() or None
+        path2 = str(body.get("path2", "") or "").strip() or None
 
         default_cpc: float | None = None
         raw_cpc = body.get("default_cpc")
@@ -1870,6 +1874,8 @@ def register_mcp_routes(
                 default_cpc=default_cpc,
                 enable_ad_group=enable_ad_group,
                 pin_headline_count=pin_headline_count,
+                path1=path1,
+                path2=path2,
             )
             return jsonify(
                 {
@@ -1909,6 +1915,8 @@ def register_mcp_routes(
         headlines = _parse_rsa_text_items(body.get("headlines"))
         descriptions = _parse_rsa_text_items(body.get("descriptions"))
         status = str(body.get("status", "") or "").strip().upper() or None
+        path1 = str(body.get("path1", "") or "").strip() or None
+        path2 = str(body.get("path2", "") or "").strip() or None
         try:
             pin_headline_count = _parse_non_neg_int(body.get("pin_headline_count"), 0)
         except ValueError as e:
@@ -1916,11 +1924,11 @@ def register_mcp_routes(
 
         if not ad_group_id or not ad_id:
             return jsonify({"ok": False, "error": "Thiếu ad_group_id hoặc ad_id."}), 400
-        if not final_url and not headlines and not descriptions and not status:
+        if not final_url and not headlines and not descriptions and not status and not path1 and not path2:
             return jsonify(
                 {
                     "ok": False,
-                    "error": "Cần ít nhất một field: final_url, headlines, descriptions hoặc status.",
+                    "error": "Cần ít nhất một field: final_url, headlines, descriptions, path1, path2 hoặc status.",
                 }
             ), 400
         if headlines and len(headlines) < 3:
@@ -1940,6 +1948,8 @@ def register_mcp_routes(
                 descriptions=descriptions or None,
                 status=status,
                 pin_headline_count=pin_headline_count,
+                path1=path1,
+                path2=path2,
             )
             return jsonify(
                 {

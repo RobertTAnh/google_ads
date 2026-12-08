@@ -2571,6 +2571,8 @@ def add_search_ad_group_to_campaign(
     default_cpc: Optional[float] = None,
     enable_ad_group: bool = True,
     pin_headline_count: int = 0,
+    path1: Optional[str] = None,
+    path2: Optional[str] = None,
 ) -> AddAdGroupResult:
     """
     Thêm ad group Search (+ keywords + RSA) vào campaign Search đã có.
@@ -2695,6 +2697,12 @@ def add_search_ad_group_to_campaign(
         rsa.descriptions.extend(
             _build_rsa_text_assets(client, dlist[:4], max_len=90, is_headline=False)
         )
+        p1 = _sanitize_rsa_path(path1)
+        p2 = _sanitize_rsa_path(path2)
+        if p1:
+            rsa.path1 = p1
+        if p2:
+            rsa.path2 = p2
         ad_response = ad_group_ad_service.mutate_ad_group_ads(customer_id=cid, operations=[ad_group_ad_op])
         ad_resource_name = ad_response.results[0].resource_name
     except GoogleAdsException as ex:
@@ -2734,6 +2742,11 @@ def _sanitize_rsa_text(text: str, max_len: int) -> str:
     if "{" in s and "}" in s and s[:max_len].count("{") != s[:max_len].count("}"):
         return s
     return s[:max_len].rstrip()
+
+
+def _sanitize_rsa_path(raw: Optional[str]) -> str:
+    """Chuẩn hóa path1/path2 RSA (tối đa 15 ký tự, bỏ dấu / thừa)."""
+    return str(raw or "").strip().strip("/")[:15]
 
 
 def _normalize_rsa_items(items: Optional[Iterable[Any]]) -> List[Any]:
@@ -2838,8 +2851,10 @@ def update_responsive_search_ad(
     descriptions: Optional[Iterable[Any]] = None,
     status: Optional[str] = None,
     pin_headline_count: int = 0,
+    path1: Optional[str] = None,
+    path2: Optional[str] = None,
 ) -> UpdateResponsiveSearchAdResult:
-    """Cập nhật RSA: headlines/descriptions/final_url qua AdService.mutate_ads; status qua AdGroupAdService."""
+    """Cập nhật RSA: headlines/descriptions/path1/path2/final_url qua AdService.mutate_ads; status qua AdGroupAdService."""
     cid = normalize_google_ads_customer_id(customer_id)
     ag_id = str(ad_group_id or "").strip().replace("-", "")
     aid = str(ad_id or "").strip().replace("-", "")
@@ -2849,10 +2864,12 @@ def update_responsive_search_ad(
     hlist = _normalize_rsa_items(headlines)
     dlist = _normalize_rsa_items(descriptions)
     url = (final_url or "").strip()
+    p1 = _sanitize_rsa_path(path1)
+    p2 = _sanitize_rsa_path(path2)
 
-    if not url and not hlist and not dlist and not status:
+    if not url and not hlist and not dlist and not status and not p1 and not p2:
         raise GoogleAdsHelperError(
-            "Cần ít nhất một field cập nhật: final_url, headlines, descriptions hoặc status."
+            "Cần ít nhất một field cập nhật: final_url, headlines, descriptions, path1, path2 hoặc status."
         )
     if hlist and len(hlist) < 3:
         raise GoogleAdsHelperError("headlines cần ít nhất 3 dòng khi cập nhật.")
@@ -2886,7 +2903,7 @@ def update_responsive_search_ad(
     ad_resource_name = ad_service.ad_path(cid, aid)
     updated_fields: List[str] = []
 
-    if url or hlist or dlist:
+    if url or hlist or dlist or p1 or p2:
         ad_op = client.get_type("AdOperation")
         ad = ad_op.update
         ad.resource_name = ad_resource_name
@@ -2912,6 +2929,12 @@ def update_responsive_search_ad(
             del ad.responsive_search_ad.descriptions[:]
             ad.responsive_search_ad.descriptions.extend(assets)
             ad_mask_paths.append("responsive_search_ad.descriptions")
+        if p1:
+            ad.responsive_search_ad.path1 = p1
+            ad_mask_paths.append("responsive_search_ad.path1")
+        if p2:
+            ad.responsive_search_ad.path2 = p2
+            ad_mask_paths.append("responsive_search_ad.path2")
 
         ad_op.update_mask.CopyFrom(FieldMask(paths=ad_mask_paths))
         try:
@@ -5293,6 +5316,8 @@ def create_search_campaign(
     positive_geo_target_type: str = "PRESENCE",
     ad_schedules: Optional[Any] = None,
     pin_headline_count: int = 0,
+    path1: Optional[str] = None,
+    path2: Optional[str] = None,
 ) -> CreateCampaignResult:
     """
     Tạo Search campaign: budget + campaign (mặc định tắt Search Partners & chọn PRESENCE)
@@ -5492,6 +5517,12 @@ def create_search_campaign(
         rsa.descriptions.extend(
             _build_rsa_text_assets(client, dlist[:4], max_len=90, is_headline=False)
         )
+        p1 = _sanitize_rsa_path(path1)
+        p2 = _sanitize_rsa_path(path2)
+        if p1:
+            rsa.path1 = p1
+        if p2:
+            rsa.path2 = p2
         ad_response = ad_group_ad_service.mutate_ad_group_ads(customer_id=cid, operations=[ad_group_ad_op])
         ad_resource_name = ad_response.results[0].resource_name
     except GoogleAdsException as ex:
@@ -5781,6 +5812,8 @@ def create_campaign_for_customer(
     positive_geo_target_type: str = "PRESENCE",
     ad_schedules: Optional[Any] = None,
     pin_headline_count: int = 0,
+    path1: Optional[str] = None,
+    path2: Optional[str] = None,
 ) -> CreateCampaignResult:
     """Router tạo campaign theo loại: SEARCH hoặc PERFORMANCE_MAX."""
     ctype = (campaign_type or "").strip().upper().replace("-", "_")
@@ -5806,6 +5839,8 @@ def create_campaign_for_customer(
             positive_geo_target_type=positive_geo_target_type,
             ad_schedules=ad_schedules,
             pin_headline_count=pin_headline_count,
+            path1=path1,
+            path2=path2,
         )
     if ctype in ("PERFORMANCE_MAX", "PMAX", "PERFORMANCEMAX"):
         raw = create_performance_max_campaign_for_local_leads(
