@@ -2442,7 +2442,7 @@ def remove_extensions(
             )
         elif lvl == "campaign":
             q = (
-                "SELECT campaign_asset.resource_name, campaign_asset.field_type "
+                "SELECT campaign.id, campaign_asset.resource_name, campaign_asset.field_type "
                 "FROM campaign_asset "
                 f"WHERE campaign.id = {cap_id} "
                 f"AND campaign_asset.field_type IN ({types_in_sql}) "
@@ -2450,7 +2450,7 @@ def remove_extensions(
             )
         else:
             q = (
-                "SELECT ad_group_asset.resource_name, ad_group_asset.field_type "
+                "SELECT ad_group.id, ad_group_asset.resource_name, ad_group_asset.field_type "
                 "FROM ad_group_asset "
                 f"WHERE ad_group.id = {ag_id} "
                 f"AND ad_group_asset.field_type IN ({types_in_sql}) "
