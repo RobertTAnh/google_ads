@@ -33,9 +33,11 @@ mcp = FastMCP(
         "Target CPA đã set trên campaign: ads_campaign_bidding (không cần date_range). "
         "Auction Insights (Search): ads_get_auction_insights. "
         "Search terms Search: ads_search_term_performance; PMax: ads_pmax_search_term_insights. "
-        "Tạo campaign mới (mutate): ads_create_campaign (SEARCH hoặc PERFORMANCE_MAX; mặc định PAUSED). "
+        "Tạo campaign mới (mutate): ads_create_campaign (SEARCH hoặc PERFORMANCE_MAX; mặc định PAUSED, tắt Search Partners & chọn PRESENCE). "
         "Thêm negative keywords: ads_add_negative_keywords. "
         "Thêm extensions (sitelink/callout/call/structured snippet) mọi cấp: ads_add_campaign_extensions (level=customer|campaign|ad_group). "
+        "Xóa extensions mọi cấp: ads_remove_extensions (level=customer|campaign|ad_group, lọc theo asset_types hoặc resource_names_json). "
+        "Đặt/thay thế lịch quảng cáo: ads_set_ad_schedule (hoặc truyền ad_schedules_json trong ads_create_campaign / ads_update_campaign). "
         "Thêm ad group Search vào campaign có sẵn: ads_add_ad_group. "
         "Cập nhật RSA: ads_update_responsive_search_ad. "
         "Cập nhật ad group: ads_update_ad_group. "
@@ -44,7 +46,7 @@ mcp = FastMCP(
         "Xóa keyword: ads_remove_keywords. "
         "Đọc copy RSA: ads_get_responsive_search_ads. "
         "List ad groups: ads_list_ad_groups. "
-        "Pause/đổi tên/xóa campaign: ads_update_campaign (status=REMOVED để xóa). "
+        "Pause/đổi tên/xóa hoặc sửa Search Partners, Vị trí PRESENCE, Lịch chạy campaign: ads_update_campaign (status=REMOVED để xóa). "
         "Đổi ngân sách ngày: ads_update_campaign_budget. "
         "Đề xuất: ads_get_recommendations; bỏ qua: ads_dismiss_recommendations. "
         "Điểm tối ưu hóa (Optimization score %): ads_get_optimization_score. "
@@ -453,6 +455,10 @@ def ads_create_campaign(
     geo_target_constant_ids: str = "2704",
     business_name: str = "",
     enable_campaign: bool = False,
+    target_search_network: bool = False,
+    target_content_network: bool = False,
+    positive_geo_target_type: str = "PRESENCE",
+    ad_schedules_json: str = "",
     payload_json: str = "",
 ) -> str:
     """
@@ -460,6 +466,14 @@ def ads_create_campaign(
 
     campaign_type: SEARCH | PERFORMANCE_MAX
     daily_budget / default_cpc / max_cpc_ceiling / target_cpa: theo đơn vị tiền tệ tài khoản (vd VND).
+
+    Cài đặt mạng / vị trí / lịch (hỗ trợ mặc định chuẩn):
+    - target_search_network: false (mặc định tắt Đối tác tìm kiếm Google) | true
+    - target_content_network: false (mặc định tắt Mạng Hiển thị)
+    - positive_geo_target_type: PRESENCE (mặc định — Sự hiện diện) | PRESENCE_OR_INTEREST | SEARCH_INTEREST
+    - ad_schedules_json: JSON array lịch chạy, vd:
+      [{"days":["T2","T3","T4","T5","T6"],"start":"08:00","end":"12:00"},{"days":["T2","T3","T4","T5","T6"],"start":"13:00","end":"16:30"}]
+      hoặc [{"day_of_week":"MONDAY","start_hour":8,"start_minute":0,"end_hour":12,"end_minute":0}]
 
     SEARCH bidding_strategy:
     - MAXIMIZE_CLICKS + max_cpc_ceiling (vd 25000) = Tối đa hóa lượt nhấp có trần CPC
@@ -490,6 +504,9 @@ def ads_create_campaign(
             "campaign_name": campaign_name,
             "daily_budget": daily_budget,
             "enable_campaign": enable_campaign,
+            "target_search_network": target_search_network,
+            "target_content_network": target_content_network,
+            "positive_geo_target_type": (positive_geo_target_type or "PRESENCE").strip() or "PRESENCE",
         }
         if mcc_id.strip():
             body["mcc_id"] = mcc_id.strip()
@@ -509,6 +526,11 @@ def ads_create_campaign(
             except json.JSONDecodeError as e:
                 return json.dumps({"ok": False, "error": f"keywords_json không hợp lệ: {e}"}, ensure_ascii=False)
             body["keywords"] = kw
+        if ad_schedules_json.strip():
+            try:
+                body["ad_schedules"] = json.loads(ad_schedules_json)
+            except json.JSONDecodeError as e:
+                return json.dumps({"ok": False, "error": f"ad_schedules_json không hợp lệ: {e}"}, ensure_ascii=False)
         if default_cpc and float(default_cpc) > 0:
             body["default_cpc"] = float(default_cpc)
         if max_cpc_ceiling and float(max_cpc_ceiling) > 0:
@@ -650,6 +672,43 @@ def ads_add_campaign_extensions(
     if not body.get("snippet_locale") and snippet_locale.strip():
         body["snippet_locale"] = snippet_locale.strip()
     return _post("/mcp/v1/add_campaign_extensions", body)
+
+
+@mcp.tool()
+def ads_remove_extensions(
+    customer_id: str,
+    level: str = "campaign",
+    campaign_id: str = "",
+    ad_group_id: str = "",
+    asset_types: str = "",
+    resource_names_json: str = "",
+    mcc_id: str = "",
+) -> str:
+    """
+    Xóa asset extension links (Sitelink / Callout / Structured Snippet / Call) ở cấp:
+    - level=customer (tài khoản) | campaign (cần campaign_id) | ad_group (cần ad_group_id)
+    Bắt buộc truyền ít nhất một trong hai để bảo vệ Call Asset:
+    - asset_types: CSV, vd "SITELINK,CALLOUT,STRUCTURED_SNIPPET" (hoặc "CALL")
+    - resource_names_json: JSON array resource_name cụ thể cần gỡ.
+    """
+    body: dict[str, Any] = {
+        "customer_id": customer_id,
+        "level": (level or "campaign").strip().lower() or "campaign",
+    }
+    if mcc_id.strip():
+        body["mcc_id"] = mcc_id.strip()
+    if campaign_id.strip():
+        body["campaign_id"] = campaign_id.strip()
+    if ad_group_id.strip():
+        body["ad_group_id"] = ad_group_id.strip()
+    if asset_types.strip():
+        body["asset_types"] = [p.strip() for p in asset_types.split(",") if p.strip()]
+    if resource_names_json.strip():
+        try:
+            body["resource_names"] = json.loads(resource_names_json)
+        except json.JSONDecodeError as e:
+            return json.dumps({"ok": False, "error": f"resource_names_json không hợp lệ: {e}"}, ensure_ascii=False)
+    return _post("/mcp/v1/remove_extensions", body)
 
 
 @mcp.tool()
@@ -891,10 +950,18 @@ def ads_update_campaign(
     mcc_id: str = "",
     campaign_name: str = "",
     status: str = "",
+    target_search_network: str = "",
+    target_content_network: str = "",
+    positive_geo_target_type: str = "",
+    ad_schedules_json: str = "",
     payload_json: str = "",
 ) -> str:
     """
-    Cập nhật campaign: đổi tên và/hoặc status (ENABLED / PAUSED / REMOVED).
+    Cập nhật campaign: đổi tên, status (ENABLED / PAUSED / REMOVED),
+    target_search_network ("false" để tắt Đối tác tìm kiếm, "true" để bật),
+    target_content_network ("false" / "true"),
+    positive_geo_target_type ("PRESENCE" = Sự hiện diện | "PRESENCE_OR_INTEREST"),
+    và/hoặc ad_schedules_json (thay thế lịch chạy quảng cáo).
     REMOVED = xóa vĩnh viễn trên Google Ads (không hoàn tác qua API).
     """
     if payload_json.strip():
@@ -915,9 +982,49 @@ def ads_update_campaign(
             body["campaign_name"] = campaign_name.strip()
         if status.strip():
             body["status"] = status.strip().upper()
+        if target_search_network.strip():
+            body["target_search_network"] = target_search_network.strip()
+        if target_content_network.strip():
+            body["target_content_network"] = target_content_network.strip()
+        if positive_geo_target_type.strip():
+            body["positive_geo_target_type"] = positive_geo_target_type.strip()
+        if ad_schedules_json.strip():
+            try:
+                body["ad_schedules"] = json.loads(ad_schedules_json)
+            except json.JSONDecodeError as e:
+                return json.dumps({"ok": False, "error": f"ad_schedules_json không hợp lệ: {e}"}, ensure_ascii=False)
     if "customer_id" not in body:
         body["customer_id"] = customer_id
     return _post("/mcp/v1/update_campaign", body)
+
+
+@mcp.tool()
+def ads_set_ad_schedule(
+    customer_id: str,
+    campaign_id: str,
+    ad_schedules_json: str,
+    replace_existing: bool = True,
+    mcc_id: str = "",
+) -> str:
+    """
+    Cài đặt hoặc thay thế lịch chạy quảng cáo (Ad Schedule) cho campaign có sẵn (Search hoặc PMax).
+    ad_schedules_json hỗ trợ:
+    - Rút gọn: [{"days":["T2","T3","T4","T5","T6"],"start":"08:00","end":"12:00"},{"days":["T2","T3","T4","T5","T6"],"start":"13:00","end":"16:30"}]
+    - Chi tiết: [{"day_of_week":"MONDAY","start_hour":8,"start_minute":0,"end_hour":12,"end_minute":0}]
+    """
+    try:
+        schedules = json.loads(ad_schedules_json)
+    except json.JSONDecodeError as e:
+        return json.dumps({"ok": False, "error": f"ad_schedules_json không hợp lệ: {e}"}, ensure_ascii=False)
+    body: dict[str, Any] = {
+        "customer_id": customer_id,
+        "campaign_id": campaign_id,
+        "ad_schedules": schedules,
+        "replace_existing": replace_existing,
+    }
+    if mcc_id.strip():
+        body["mcc_id"] = mcc_id.strip()
+    return _post("/mcp/v1/set_ad_schedule", body)
 
 
 @mcp.tool()

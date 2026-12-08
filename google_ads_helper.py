@@ -289,6 +289,9 @@ class CreateCampaignResult:
     keyword_count: int = 0
     bidding_strategy: str = ""
     max_cpc_ceiling: Optional[float] = None
+    target_search_network: Optional[bool] = None
+    positive_geo_target_type: str = ""
+    ad_schedule_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -523,6 +526,30 @@ class UpdateCampaignResult:
     campaign_id: str
     campaign_resource_name: str
     updated_fields: Tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class SetAdScheduleResult:
+    """Kết quả cài đặt/thay thế lịch chạy quảng cáo (Ad Schedule) cho campaign."""
+
+    customer_id: str
+    campaign_id: str
+    removed_count: int
+    added_count: int
+    resource_names: Tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class RemoveExtensionsResult:
+    """Kết quả xóa asset extension (Sitelink / Callout / Structured Snippet / Call) ở cấp customer / campaign / ad_group."""
+
+    customer_id: str
+    level: str
+    campaign_id: str
+    ad_group_id: str
+    removed_count: int
+    removed_resource_names: Tuple[str, ...]
+    by_field_type: Dict[str, int]
 
 
 @dataclass(frozen=True)
@@ -913,7 +940,7 @@ def _apply_search_campaign_bidding(
         campaign.maximize_conversions.target_cpa_micros = _currency_to_micros(float(target_cpa))
         return
     # MAXIMIZE_CONVERSIONS
-    campaign.maximize_conversions.CopyFrom(client.get_type("MaximizeConversions"))
+    campaign.maximize_conversions = client.get_type("MaximizeConversions")
 
 
 def load_google_ads_client(
@@ -2329,6 +2356,187 @@ def add_campaign_extensions(
     )
 
 
+_ALLOWED_EXTENSION_FIELD_TYPES = ("SITELINK", "CALLOUT", "STRUCTURED_SNIPPET", "CALL")
+
+
+def remove_extensions(
+    client: GoogleAdsClient,
+    customer_id: str,
+    *,
+    level: str = "campaign",
+    campaign_id: str = "",
+    ad_group_id: str = "",
+    asset_types: Optional[Iterable[str]] = None,
+    resource_names: Optional[Iterable[str]] = None,
+) -> RemoveExtensionsResult:
+    """
+    Xóa asset extension links (CustomerAsset / CampaignAsset / AdGroupAsset).
+    An toàn bắt buộc: phải truyền ít nhất asset_types (vd ['SITELINK','CALLOUT','STRUCTURED_SNIPPET'])
+    hoặc resource_names cụ thể (không tự xóa hết toàn bộ tài khoản để bảo vệ Call Asset).
+    """
+    cid = normalize_google_ads_customer_id(customer_id)
+    if not cid:
+        raise GoogleAdsHelperError("customer_id là bắt buộc.")
+
+    lvl = (level or "campaign").strip().lower()
+    if lvl in ("account", "customer"):
+        lvl = "customer"
+    elif lvl in ("adgroup", "ad_group"):
+        lvl = "ad_group"
+    elif lvl != "campaign":
+        raise GoogleAdsHelperError("level phải là 'customer', 'campaign' hoặc 'ad_group'.")
+
+    cap_id = str(campaign_id or "").strip().replace("-", "")
+    ag_id = str(ad_group_id or "").strip().replace("-", "")
+    if lvl == "campaign" and not cap_id.isdigit():
+        raise GoogleAdsHelperError("level='campaign' yêu cầu campaign_id hợp lệ.")
+    if lvl == "ad_group" and not ag_id.isdigit():
+        raise GoogleAdsHelperError("level='ad_group' yêu cầu ad_group_id hợp lệ.")
+
+    explicit_rns = [str(x).strip() for x in (resource_names or []) if str(x).strip()]
+    normalized_types: List[str] = []
+    for t in asset_types or []:
+        t_norm = str(t or "").strip().upper().replace("-", "_").replace(" ", "_")
+        if not t_norm:
+            continue
+        if t_norm in ("SITELINKS",):
+            t_norm = "SITELINK"
+        elif t_norm in ("CALLOUTS",):
+            t_norm = "CALLOUT"
+        elif t_norm in ("STRUCTURED_SNIPPETS", "SNIPPET", "SNIPPETS"):
+            t_norm = "STRUCTURED_SNIPPET"
+        elif t_norm in ("PHONE", "CALL_ASSET"):
+            t_norm = "CALL"
+        if t_norm not in _ALLOWED_EXTENSION_FIELD_TYPES:
+            raise GoogleAdsHelperError(
+                f"asset_type không hợp lệ: {t!r}. Hỗ trợ: {', '.join(_ALLOWED_EXTENSION_FIELD_TYPES)}."
+            )
+        if t_norm not in normalized_types:
+            normalized_types.append(t_norm)
+
+    if not explicit_rns and not normalized_types:
+        raise GoogleAdsHelperError(
+            "Cần truyền ít nhất asset_types (vd SITELINK, CALLOUT, STRUCTURED_SNIPPET) "
+            "hoặc resource_names để tránh xóa nhầm toàn bộ tiện ích (như Call Asset)."
+        )
+
+    ga_service = client.get_service("GoogleAdsService")
+    to_remove: List[Tuple[str, str]] = []
+    seen_rns: set[str] = set()
+
+    for rn in explicit_rns:
+        if rn in seen_rns:
+            continue
+        seen_rns.add(rn)
+        inferred_type = rn.rsplit("~", 1)[-1].upper() if "~" in rn else "UNKNOWN"
+        to_remove.append((rn, inferred_type))
+
+    if normalized_types:
+        types_in_sql = ", ".join(normalized_types)
+        if lvl == "customer":
+            q = (
+                "SELECT customer_asset.resource_name, customer_asset.field_type "
+                "FROM customer_asset "
+                f"WHERE customer_asset.field_type IN ({types_in_sql}) "
+                "AND customer_asset.status != REMOVED"
+            )
+        elif lvl == "campaign":
+            q = (
+                "SELECT campaign_asset.resource_name, campaign_asset.field_type "
+                "FROM campaign_asset "
+                f"WHERE campaign.id = {cap_id} "
+                f"AND campaign_asset.field_type IN ({types_in_sql}) "
+                "AND campaign_asset.status != REMOVED"
+            )
+        else:
+            q = (
+                "SELECT ad_group_asset.resource_name, ad_group_asset.field_type "
+                "FROM ad_group_asset "
+                f"WHERE ad_group.id = {ag_id} "
+                f"AND ad_group_asset.field_type IN ({types_in_sql}) "
+                "AND ad_group_asset.status != REMOVED"
+            )
+        try:
+            for row in ga_service.search(customer_id=cid, query=q):
+                obj = (
+                    row.customer_asset
+                    if lvl == "customer"
+                    else (row.campaign_asset if lvl == "campaign" else row.ad_group_asset)
+                )
+                rn = str(getattr(obj, "resource_name", "") or "")
+                ft = _proto_enum_name(getattr(obj, "field_type", None)) or "UNKNOWN"
+                if rn and rn not in seen_rns:
+                    seen_rns.add(rn)
+                    to_remove.append((rn, ft))
+        except GoogleAdsException as ex:
+            raise GoogleAdsHelperError(
+                f"Google Ads API error querying extensions (level={lvl}):\n{_format_googleads_exception(ex)}"
+            ) from ex
+        except (google_api_exceptions.GoogleAPICallError, google_api_exceptions.RetryError) as ex:
+            raise GoogleAdsHelperError(f"Transport error for customer {cid}: {ex}") from ex
+
+    if not to_remove:
+        return RemoveExtensionsResult(
+            customer_id=cid,
+            level=lvl,
+            campaign_id=cap_id if cap_id.isdigit() else "",
+            ad_group_id=ag_id if ag_id.isdigit() else "",
+            removed_count=0,
+            removed_resource_names=(),
+            by_field_type={},
+        )
+
+    removed_rns: List[str] = []
+    by_field_type: Dict[str, int] = {}
+    try:
+        if lvl == "customer":
+            svc = client.get_service("CustomerAssetService")
+            ops = []
+            for rn, ft in to_remove:
+                op = client.get_type("CustomerAssetOperation")
+                op.remove = rn
+                ops.append(op)
+                by_field_type[ft] = by_field_type.get(ft, 0) + 1
+            resp = svc.mutate_customer_assets(customer_id=cid, operations=ops)
+            removed_rns = [r.resource_name for r in resp.results] or [rn for rn, _ in to_remove]
+        elif lvl == "campaign":
+            svc = client.get_service("CampaignAssetService")
+            ops = []
+            for rn, ft in to_remove:
+                op = client.get_type("CampaignAssetOperation")
+                op.remove = rn
+                ops.append(op)
+                by_field_type[ft] = by_field_type.get(ft, 0) + 1
+            resp = svc.mutate_campaign_assets(customer_id=cid, operations=ops)
+            removed_rns = [r.resource_name for r in resp.results] or [rn for rn, _ in to_remove]
+        else:
+            svc = client.get_service("AdGroupAssetService")
+            ops = []
+            for rn, ft in to_remove:
+                op = client.get_type("AdGroupAssetOperation")
+                op.remove = rn
+                ops.append(op)
+                by_field_type[ft] = by_field_type.get(ft, 0) + 1
+            resp = svc.mutate_ad_group_assets(customer_id=cid, operations=ops)
+            removed_rns = [r.resource_name for r in resp.results] or [rn for rn, _ in to_remove]
+    except GoogleAdsException as ex:
+        raise GoogleAdsHelperError(
+            f"Google Ads API error removing extensions (level={lvl}):\n{_format_googleads_exception(ex)}"
+        ) from ex
+    except (google_api_exceptions.GoogleAPICallError, google_api_exceptions.RetryError) as ex:
+        raise GoogleAdsHelperError(f"Transport error for customer {cid}: {ex}") from ex
+
+    return RemoveExtensionsResult(
+        customer_id=cid,
+        level=lvl,
+        campaign_id=cap_id if cap_id.isdigit() else "",
+        ad_group_id=ag_id if ag_id.isdigit() else "",
+        removed_count=len(removed_rns),
+        removed_resource_names=tuple(removed_rns),
+        by_field_type=by_field_type,
+    )
+
+
 def _campaign_is_manual_cpc(client: GoogleAdsClient, customer_id: str, campaign_id: str) -> bool:
     ga_service = client.get_service("GoogleAdsService")
     query = f"""
@@ -2481,11 +2689,11 @@ def add_search_ad_group_to_campaign(
         rsa = ad.responsive_search_ad
         for text in hlist[:15]:
             asset = client.get_type("AdTextAsset")
-            asset.text = text[:30]
+            asset.text = _sanitize_rsa_text(text, 30)
             rsa.headlines.append(asset)
         for text in dlist[:4]:
             asset = client.get_type("AdTextAsset")
-            asset.text = text[:90]
+            asset.text = _sanitize_rsa_text(text, 90)
             rsa.descriptions.append(asset)
         ad_response = ad_group_ad_service.mutate_ad_group_ads(customer_id=cid, operations=[ad_group_ad_op])
         ad_resource_name = ad_response.results[0].resource_name
@@ -2506,14 +2714,36 @@ def add_search_ad_group_to_campaign(
     )
 
 
+_DYNAMIC_INSERTION_RE = re.compile(
+    r"^(\{(?:[Kk][Ee][Yy][Ww][Oo][Rr][Dd]|LOCATION\([^)]*\)):)([^}]*)(\})$"
+)
+
+
+def _sanitize_rsa_text(text: str, max_len: int) -> str:
+    """Cắt text RSA theo max_len nhưng không cắt vỡ cú pháp {KeyWord:...} / {LOCATION(...):...}."""
+    s = str(text).strip()
+    m = _DYNAMIC_INSERTION_RE.match(s)
+    if m:
+        prefix, default_txt, suffix = m.group(1), m.group(2), m.group(3)
+        if len(default_txt) > max_len:
+            default_txt = default_txt[:max_len].rstrip()
+        return f"{prefix}{default_txt}{suffix}"
+    if len(s) <= max_len:
+        return s
+    # Nếu chứa cặp {..} (vd COUNTDOWN/CUSTOMIZER) và cắt ở max_len làm hở ngoặc '{' thì giữ nguyên để API kiểm tra.
+    if "{" in s and "}" in s and s[:max_len].count("{") != s[:max_len].count("}"):
+        return s
+    return s[:max_len].rstrip()
+
+
 def _build_rsa_text_assets(client: GoogleAdsClient, texts: Iterable[str], *, max_len: int) -> List[Any]:
     out: List[Any] = []
     for text in texts:
-        s = str(text).strip()
+        s = _sanitize_rsa_text(text, max_len)
         if not s:
             continue
         asset = client.get_type("AdTextAsset")
-        asset.text = s[:max_len]
+        asset.text = s
         out.append(asset)
     return out
 
@@ -3011,6 +3241,312 @@ def list_ad_groups_for_customer(
     return rows
 
 
+def _enum_member(enum_obj: Any, name: str) -> Any:
+    """Tra cứu an toàn enum member trên cả client.enums.<Enum> và nested proto-plus enum."""
+    val = getattr(enum_obj, name, None)
+    if val is not None:
+        return val
+    cls_name = getattr(enum_obj, "__name__", "")
+    if cls_name.endswith("Enum"):
+        nested = getattr(enum_obj, cls_name[:-4], None)
+        if nested is not None:
+            val = getattr(nested, name, None)
+            if val is not None:
+                return val
+    raise GoogleAdsHelperError(f"Không tìm thấy enum member {name!r} trong {enum_obj!r}.")
+
+
+def _parse_positive_geo_target_type(client: GoogleAdsClient, raw: Optional[str]) -> Tuple[Any, str]:
+    """Chuẩn hóa PositiveGeoTargetTypeEnum (mặc định PRESENCE)."""
+    norm = (raw or "PRESENCE").strip().upper().replace("-", "_").replace(" ", "_")
+    aliases = {
+        "": "PRESENCE",
+        "PRESENCE": "PRESENCE",
+        "PRESENCE_ONLY": "PRESENCE",
+        "SU_HIEN_DIEN": "PRESENCE",
+        "HIEN_DIEN": "PRESENCE",
+        "PRESENCE_OR_INTEREST": "PRESENCE_OR_INTEREST",
+        "DEFAULT": "PRESENCE_OR_INTEREST",
+        "SEARCH_INTEREST": "SEARCH_INTEREST",
+    }
+    canonical = aliases.get(norm, norm)
+    if canonical not in ("PRESENCE", "PRESENCE_OR_INTEREST", "SEARCH_INTEREST"):
+        raise GoogleAdsHelperError(
+            f"positive_geo_target_type không hợp lệ: {raw!r}. "
+            "Dùng PRESENCE (Sự hiện diện), PRESENCE_OR_INTEREST hoặc SEARCH_INTEREST."
+        )
+    enum_obj = client.enums.PositiveGeoTargetTypeEnum
+    return _enum_member(enum_obj, canonical), canonical
+
+
+_DAY_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "MONDAY": ("MONDAY",),
+    "MON": ("MONDAY",),
+    "T2": ("MONDAY",),
+    "THU2": ("MONDAY",),
+    "2": ("MONDAY",),
+    "TUESDAY": ("TUESDAY",),
+    "TUE": ("TUESDAY",),
+    "T3": ("TUESDAY",),
+    "THU3": ("TUESDAY",),
+    "3": ("TUESDAY",),
+    "WEDNESDAY": ("WEDNESDAY",),
+    "WED": ("WEDNESDAY",),
+    "T4": ("WEDNESDAY",),
+    "THU4": ("WEDNESDAY",),
+    "4": ("WEDNESDAY",),
+    "THURSDAY": ("THURSDAY",),
+    "THU": ("THURSDAY",),
+    "T5": ("THURSDAY",),
+    "THU5": ("THURSDAY",),
+    "5": ("THURSDAY",),
+    "FRIDAY": ("FRIDAY",),
+    "FRI": ("FRIDAY",),
+    "T6": ("FRIDAY",),
+    "THU6": ("FRIDAY",),
+    "6": ("FRIDAY",),
+    "SATURDAY": ("SATURDAY",),
+    "SAT": ("SATURDAY",),
+    "T7": ("SATURDAY",),
+    "THU7": ("SATURDAY",),
+    "7": ("SATURDAY",),
+    "SUNDAY": ("SUNDAY",),
+    "SUN": ("SUNDAY",),
+    "CN": ("SUNDAY",),
+    "8": ("SUNDAY",),
+    "WEEKDAYS": ("MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY"),
+    "T2-T6": ("MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY"),
+    "MON-FRI": ("MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY"),
+    "WEEKEND": ("SATURDAY", "SUNDAY"),
+    "ALL": ("MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY"),
+    "EVERYDAY": ("MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY"),
+}
+
+_MINUTE_ENUM_NAMES: Dict[int, str] = {
+    0: "ZERO",
+    15: "FIFTEEN",
+    30: "THIRTY",
+    45: "FORTY_FIVE",
+}
+
+
+def _expand_schedule_days(raw_days: Any) -> List[str]:
+    if raw_days is None:
+        return []
+    tokens: List[str] = []
+    if isinstance(raw_days, (list, tuple)):
+        tokens = [str(x).strip() for x in raw_days if str(x).strip()]
+    else:
+        tokens = [p.strip() for p in str(raw_days).split(",") if p.strip()]
+    out: List[str] = []
+    for tok in tokens:
+        key = tok.upper().replace(" ", "")
+        days = _DAY_ALIASES.get(key)
+        if not days:
+            raise GoogleAdsHelperError(
+                f"Ngày trong tuần không hợp lệ: {tok!r}. "
+                "Dùng MONDAY..SUNDAY, T2..T7, CN hoặc WEEKDAYS."
+            )
+        for d in days:
+            if d not in out:
+                out.append(d)
+    return out
+
+
+def _parse_hhmm(raw: Any, *, field_name: str, allow_24: bool) -> Tuple[int, int]:
+    s = str(raw or "").strip()
+    if ":" not in s:
+        raise GoogleAdsHelperError(f"{field_name} phải có dạng HH:MM (vd 08:00, 16:30), nhận {raw!r}.")
+    parts = s.split(":", 1)
+    if not (parts[0].isdigit() and parts[1].isdigit()):
+        raise GoogleAdsHelperError(f"{field_name} không hợp lệ: {raw!r}.")
+    hour, minute = int(parts[0]), int(parts[1])
+    max_h = 24 if allow_24 else 23
+    if hour < 0 or hour > max_h:
+        raise GoogleAdsHelperError(f"{field_name} giờ phải từ 0 đến {max_h}, nhận {hour}.")
+    if minute not in _MINUTE_ENUM_NAMES:
+        raise GoogleAdsHelperError(f"{field_name} phút chỉ chấp nhận 00, 15, 30, 45 (nhận {minute}).")
+    if hour == 24 and minute != 0:
+        raise GoogleAdsHelperError(f"{field_name} khi giờ = 24 thì phút phải là 00.")
+    return hour, minute
+
+
+def parse_ad_schedule_specs(raw: Any) -> List[Dict[str, Any]]:
+    """
+    Chuẩn hóa danh sách Ad Schedule thành [{day_of_week, start_hour, start_minute, end_hour, end_minute}].
+    Hỗ trợ 2 dạng:
+    - Chi tiết: {"day_of_week": "MONDAY", "start_hour": 8, "start_minute": 0, "end_hour": 12, "end_minute": 0}
+    - Rút gọn:  {"days": ["T2","T3","T4","T5","T6"], "start": "08:00", "end": "12:00"} (hoặc "day": "WEEKDAYS")
+    """
+    if raw is None or raw == "":
+        return []
+    data = raw
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return []
+        try:
+            data = json.loads(s)
+        except json.JSONDecodeError as e:
+            raise GoogleAdsHelperError(f"ad_schedules_json không hợp lệ: {e}") from e
+    if isinstance(data, dict):
+        data = [data]
+    if not isinstance(data, list):
+        raise GoogleAdsHelperError("ad_schedules phải là JSON array hoặc object.")
+
+    out: List[Dict[str, Any]] = []
+    seen: set[Tuple[str, int, int, int, int]] = set()
+    for item in data:
+        if not isinstance(item, dict):
+            raise GoogleAdsHelperError("Mỗi phần tử trong ad_schedules phải là object JSON.")
+        days_raw = item.get("days", item.get("day_of_week", item.get("day")))
+        days = _expand_schedule_days(days_raw)
+        if not days:
+            raise GoogleAdsHelperError(f"Thiếu day_of_week / days trong schedule item: {item!r}.")
+
+        if "start" in item and item["start"] is not None:
+            sh, sm = _parse_hhmm(item["start"], field_name="start", allow_24=False)
+        else:
+            sh = int(item.get("start_hour", 0))
+            sm = int(item.get("start_minute", 0))
+            if sh < 0 or sh > 23:
+                raise GoogleAdsHelperError(f"start_hour phải 0..23, nhận {sh}.")
+            if sm not in _MINUTE_ENUM_NAMES:
+                raise GoogleAdsHelperError(f"start_minute chỉ nhận 0/15/30/45, nhận {sm}.")
+
+        if "end" in item and item["end"] is not None:
+            eh, em = _parse_hhmm(item["end"], field_name="end", allow_24=True)
+        else:
+            eh = int(item.get("end_hour", 24))
+            em = int(item.get("end_minute", 0))
+            if eh < 0 or eh > 24:
+                raise GoogleAdsHelperError(f"end_hour phải 0..24, nhận {eh}.")
+            if em not in _MINUTE_ENUM_NAMES:
+                raise GoogleAdsHelperError(f"end_minute chỉ nhận 0/15/30/45, nhận {em}.")
+            if eh == 24 and em != 0:
+                raise GoogleAdsHelperError("end_hour = 24 thì end_minute phải là 0.")
+
+        if (eh * 60 + em) <= (sh * 60 + sm):
+            raise GoogleAdsHelperError(
+                f"Khung giờ kết thúc ({eh:02d}:{em:02d}) phải lớn hơn bắt đầu ({sh:02d}:{sm:02d})."
+            )
+
+        for d in days:
+            key = (d, sh, sm, eh, em)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(
+                {
+                    "day_of_week": d,
+                    "start_hour": sh,
+                    "start_minute": sm,
+                    "end_hour": eh,
+                    "end_minute": em,
+                }
+            )
+    return out
+
+
+def _apply_campaign_ad_schedules(
+    client: GoogleAdsClient,
+    cid: str,
+    campaign_resource_name: str,
+    campaign_id: str,
+    schedules: List[Dict[str, Any]],
+    *,
+    replace_existing: bool = True,
+) -> SetAdScheduleResult:
+    ga_service = client.get_service("GoogleAdsService")
+    campaign_criterion_service = client.get_service("CampaignCriterionService")
+    day_enum = client.enums.DayOfWeekEnum
+    min_enum = client.enums.MinuteOfHourEnum
+
+    ops: List[Any] = []
+    removed_count = 0
+    if replace_existing:
+        q = (
+            "SELECT campaign_criterion.resource_name "
+            "FROM campaign_criterion "
+            f"WHERE campaign.id = {campaign_id} "
+            "AND campaign_criterion.type = AD_SCHEDULE "
+            "AND campaign_criterion.status != REMOVED"
+        )
+        try:
+            for row in ga_service.search(customer_id=cid, query=q):
+                rn = str(getattr(row.campaign_criterion, "resource_name", "") or "")
+                if rn:
+                    rm_op = client.get_type("CampaignCriterionOperation")
+                    rm_op.remove = rn
+                    ops.append(rm_op)
+                    removed_count += 1
+        except GoogleAdsException as ex:
+            raise GoogleAdsHelperError(
+                f"Google Ads API error querying existing ad schedules:\n{_format_googleads_exception(ex)}"
+            ) from ex
+
+    for spec in schedules:
+        op = client.get_type("CampaignCriterionOperation")
+        crit = op.create
+        crit.campaign = campaign_resource_name
+        sched = crit.ad_schedule
+        sched.day_of_week = _enum_member(day_enum, spec["day_of_week"])
+        sched.start_hour = int(spec["start_hour"])
+        sched.start_minute = _enum_member(min_enum, _MINUTE_ENUM_NAMES[int(spec["start_minute"])])
+        sched.end_hour = int(spec["end_hour"])
+        sched.end_minute = _enum_member(min_enum, _MINUTE_ENUM_NAMES[int(spec["end_minute"])])
+        ops.append(op)
+
+    added_rns: List[str] = []
+    if ops:
+        try:
+            resp = campaign_criterion_service.mutate_campaign_criteria(customer_id=cid, operations=ops)
+            # Kết quả xóa đứng trước, kết quả tạo mới đứng sau.
+            added_rns = [r.resource_name for r in resp.results[removed_count:]]
+        except GoogleAdsException as ex:
+            raise GoogleAdsHelperError(
+                f"Google Ads API error setting ad schedule:\n{_format_googleads_exception(ex)}"
+            ) from ex
+        except (google_api_exceptions.GoogleAPICallError, google_api_exceptions.RetryError) as ex:
+            raise GoogleAdsHelperError(f"Transport error for customer {cid}: {ex}") from ex
+
+    return SetAdScheduleResult(
+        customer_id=cid,
+        campaign_id=campaign_id,
+        removed_count=removed_count,
+        added_count=len(schedules),
+        resource_names=tuple(added_rns),
+    )
+
+
+def set_campaign_ad_schedule(
+    client: GoogleAdsClient,
+    customer_id: str,
+    campaign_id: str,
+    *,
+    ad_schedules: Any,
+    replace_existing: bool = True,
+) -> SetAdScheduleResult:
+    """Cài đặt hoặc thay thế lịch chạy quảng cáo (Ad Schedule) cho campaign có sẵn."""
+    cid = normalize_google_ads_customer_id(customer_id)
+    cap_id = str(campaign_id or "").strip().replace("-", "")
+    if not cid or not cap_id.isdigit():
+        raise GoogleAdsHelperError("customer_id và campaign_id hợp lệ là bắt buộc.")
+    specs = parse_ad_schedule_specs(ad_schedules)
+    if not specs and not replace_existing:
+        raise GoogleAdsHelperError("Cần truyền ít nhất 1 khung giờ ad_schedules.")
+    campaign_service = client.get_service("CampaignService")
+    campaign_rn = campaign_service.campaign_path(cid, cap_id)
+    return _apply_campaign_ad_schedules(
+        client,
+        cid,
+        campaign_rn,
+        cap_id,
+        specs,
+        replace_existing=replace_existing,
+    )
+
+
 def _parse_campaign_status(client: GoogleAdsClient, raw: Optional[str]) -> Any:
     name = (raw or "").strip().upper()
     enum = client.enums.CampaignStatusEnum
@@ -3029,20 +3565,39 @@ def update_campaign(
     *,
     campaign_name: Optional[str] = None,
     status: Optional[str] = None,
+    target_search_network: Optional[bool] = None,
+    target_content_network: Optional[bool] = None,
+    positive_geo_target_type: Optional[str] = None,
+    ad_schedules: Optional[Any] = None,
 ) -> UpdateCampaignResult:
-    """Cập nhật campaign: tên và/hoặc status (ENABLED / PAUSED / REMOVED)."""
+    """
+    Cập nhật campaign: tên, status (ENABLED/PAUSED/REMOVED), Search Partners,
+    Mạng Hiển thị, tùy chọn vị trí (PRESENCE / PRESENCE_OR_INTEREST) và Lịch quảng cáo.
+    """
     cid = normalize_google_ads_customer_id(customer_id)
     cap_id = str(campaign_id or "").strip().replace("-", "")
     if not cid or not cap_id.isdigit():
         raise GoogleAdsHelperError("customer_id và campaign_id hợp lệ là bắt buộc.")
 
     name = (campaign_name or "").strip()
-    if not name and not status:
-        raise GoogleAdsHelperError("Cần ít nhất một field: campaign_name hoặc status.")
-
-    if status and str(status).strip().upper() == "REMOVED" and name:
+    has_other_updates = any(
+        [
+            bool(name),
+            target_search_network is not None,
+            target_content_network is not None,
+            bool((positive_geo_target_type or "").strip()),
+            ad_schedules is not None,
+        ]
+    )
+    if not status and not has_other_updates:
         raise GoogleAdsHelperError(
-            "Khi xóa campaign (status=REMOVED) không đổi tên cùng lúc — chỉ truyền status=REMOVED."
+            "Cần ít nhất một field cập nhật: campaign_name, status, target_search_network, "
+            "target_content_network, positive_geo_target_type hoặc ad_schedules."
+        )
+
+    if status and str(status).strip().upper() == "REMOVED" and has_other_updates:
+        raise GoogleAdsHelperError(
+            "Khi xóa campaign (status=REMOVED) không cập nhật field khác cùng lúc — chỉ truyền status=REMOVED."
         )
 
     campaign_service = client.get_service("CampaignService")
@@ -3057,18 +3612,37 @@ def update_campaign(
     if status:
         camp.status = _parse_campaign_status(client, status)
         mask_paths.append("status")
-    op.update_mask.CopyFrom(FieldMask(paths=mask_paths))
-    try:
-        campaign_service.mutate_campaigns(customer_id=cid, operations=[op])
-    except GoogleAdsException as ex:
-        raise GoogleAdsHelperError(
-            f"Google Ads API error updating campaign:\n{_format_googleads_exception(ex)}"
-        ) from ex
+    if target_search_network is not None:
+        camp.network_settings.target_search_network = bool(target_search_network)
+        mask_paths.append("network_settings.target_search_network")
+    if target_content_network is not None:
+        camp.network_settings.target_content_network = bool(target_content_network)
+        mask_paths.append("network_settings.target_content_network")
+    if (positive_geo_target_type or "").strip():
+        geo_enum_val, _ = _parse_positive_geo_target_type(client, positive_geo_target_type)
+        camp.geo_target_type_setting.positive_geo_target_type = geo_enum_val
+        mask_paths.append("geo_target_type_setting.positive_geo_target_type")
+
+    updated_fields: List[str] = list(mask_paths)
+    if mask_paths:
+        op.update_mask.CopyFrom(FieldMask(paths=mask_paths))
+        try:
+            campaign_service.mutate_campaigns(customer_id=cid, operations=[op])
+        except GoogleAdsException as ex:
+            raise GoogleAdsHelperError(
+                f"Google Ads API error updating campaign:\n{_format_googleads_exception(ex)}"
+            ) from ex
+
+    if ad_schedules is not None:
+        specs = parse_ad_schedule_specs(ad_schedules)
+        _apply_campaign_ad_schedules(client, cid, resource_name, cap_id, specs, replace_existing=True)
+        updated_fields.append("ad_schedule")
+
     return UpdateCampaignResult(
         customer_id=cid,
         campaign_id=cap_id,
         campaign_resource_name=resource_name,
-        updated_fields=tuple(mask_paths),
+        updated_fields=tuple(updated_fields),
     )
 
 
@@ -4649,9 +5223,14 @@ def create_search_campaign(
     bidding_strategy: Optional[str] = None,
     geo_target_constant_ids: Optional[List[int]] = None,
     enable_campaign: bool = False,
+    target_search_network: bool = False,
+    target_content_network: bool = False,
+    positive_geo_target_type: str = "PRESENCE",
+    ad_schedules: Optional[Any] = None,
 ) -> CreateCampaignResult:
     """
-    Tạo Search campaign: budget + campaign + (tuỳ chọn) geo + ad group + keywords + RSA.
+    Tạo Search campaign: budget + campaign (mặc định tắt Search Partners & chọn PRESENCE)
+    + (tuỳ chọn) geo + ad schedule + ad group + keywords + RSA.
     Mặc định PAUSED để agent kiểm tra trước khi bật.
     """
     cid = normalize_google_ads_customer_id(customer_id)
@@ -4685,6 +5264,9 @@ def create_search_campaign(
         kw_specs.append({"text": text, "match_type": str(item.get("match_type", "PHRASE") or "PHRASE")})
     if not kw_specs:
         raise GoogleAdsHelperError("Cần ít nhất một keyword (mảng {text, match_type}).")
+
+    geo_type_enum, canonical_geo_type = _parse_positive_geo_target_type(client, positive_geo_target_type)
+    schedule_specs = parse_ad_schedule_specs(ad_schedules) if ad_schedules else []
 
     resolved_bidding = _resolve_search_bidding_strategy(
         bidding_strategy,
@@ -4730,9 +5312,10 @@ def create_search_campaign(
     campaign.advertising_channel_type = client.enums.AdvertisingChannelTypeEnum.SEARCH
     campaign.campaign_budget = ""
     campaign.network_settings.target_google_search = True
-    campaign.network_settings.target_search_network = True
-    campaign.network_settings.target_content_network = False
+    campaign.network_settings.target_search_network = bool(target_search_network)
+    campaign.network_settings.target_content_network = bool(target_content_network)
     campaign.network_settings.target_partner_search_network = False
+    campaign.geo_target_type_setting.positive_geo_target_type = geo_type_enum
 
     eu_status = getattr(client.enums, "EuPoliticalAdvertisingStatusEnum", None)
     if eu_status is not None:
@@ -4782,6 +5365,17 @@ def create_search_campaign(
                 f"Campaign created, but location targeting failed:\n{_format_googleads_exception(ex)}"
             ) from ex
 
+    camp_tail_id = _resource_tail_id(campaign_resource_name)
+    if schedule_specs:
+        _apply_campaign_ad_schedules(
+            client,
+            cid,
+            campaign_resource_name,
+            camp_tail_id,
+            schedule_specs,
+            replace_existing=False,
+        )
+
     try:
         ad_group_op = client.get_type("AdGroupOperation")
         ag = ad_group_op.create
@@ -4827,11 +5421,11 @@ def create_search_campaign(
         rsa = ad.responsive_search_ad
         for text in hlist[:15]:
             asset = client.get_type("AdTextAsset")
-            asset.text = text[:30]
+            asset.text = _sanitize_rsa_text(text, 30)
             rsa.headlines.append(asset)
         for text in dlist[:4]:
             asset = client.get_type("AdTextAsset")
-            asset.text = text[:90]
+            asset.text = _sanitize_rsa_text(text, 90)
             rsa.descriptions.append(asset)
         ad_response = ad_group_ad_service.mutate_ad_group_ads(customer_id=cid, operations=[ad_group_ad_op])
         ad_resource_name = ad_response.results[0].resource_name
@@ -4843,7 +5437,7 @@ def create_search_campaign(
     return CreateCampaignResult(
         customer_id=cid,
         campaign_type="SEARCH",
-        campaign_id=_resource_tail_id(campaign_resource_name),
+        campaign_id=camp_tail_id,
         campaign_resource_name=campaign_resource_name,
         budget_resource_name=budget_resource_name,
         status="ENABLED" if enable_campaign else "PAUSED",
@@ -4853,6 +5447,9 @@ def create_search_campaign(
         keyword_count=len(kw_specs),
         bidding_strategy=resolved_bidding,
         max_cpc_ceiling=applied_ceiling,
+        target_search_network=bool(target_search_network),
+        positive_geo_target_type=canonical_geo_type,
+        ad_schedule_count=len(schedule_specs),
     )
 
 
@@ -4895,6 +5492,8 @@ def create_performance_max_campaign_for_local_leads(
     headlines: Optional[Iterable[str]] = None,
     long_headlines: Optional[Iterable[str]] = None,
     descriptions: Optional[Iterable[str]] = None,
+    positive_geo_target_type: str = "PRESENCE",
+    ad_schedules: Optional[Any] = None,
 ) -> Dict[str, str]:
     """
     Creates a basic Performance Max campaign for local lead gen.
@@ -4908,6 +5507,9 @@ def create_performance_max_campaign_for_local_leads(
         raise GoogleAdsHelperError("Customer ID is required.")
     if daily_budget <= 0:
         raise GoogleAdsHelperError("Daily budget must be > 0.")
+
+    geo_type_enum, canonical_geo_type = _parse_positive_geo_target_type(client, positive_geo_target_type)
+    schedule_specs = parse_ad_schedule_specs(ad_schedules) if ad_schedules else []
 
     campaign_budget_service = client.get_service("CampaignBudgetService")
     campaign_service = client.get_service("CampaignService")
@@ -4935,28 +5537,32 @@ def create_performance_max_campaign_for_local_leads(
     campaign.status = client.enums.CampaignStatusEnum.PAUSED
     campaign.advertising_channel_type = client.enums.AdvertisingChannelTypeEnum.PERFORMANCE_MAX
     campaign.campaign_budget = ""  # temp; set after budget created via resource name returned
+    campaign.geo_target_type_setting.positive_geo_target_type = geo_type_enum
+
+    eu_status = getattr(client.enums, "EuPoliticalAdvertisingStatusEnum", None)
+    if eu_status is not None:
+        does_not_contain = getattr(eu_status, "DOES_NOT_CONTAIN_EU_POLITICAL_ADVERTISING", None)
+        if does_not_contain is not None:
+            campaign.contains_eu_political_advertising = does_not_contain
 
     # Bidding: Maximize conversions (lead gen). Optionally set target CPA.
-    # Note: If you set target_cpa_micros, Google will try to hit that CPA.
-    # If you don't, it will just maximize conversions.
     if target_cpa_micros is not None:
         campaign.maximize_conversions.target_cpa_micros = target_cpa_micros
     else:
-        campaign.maximize_conversions.CopyFrom(client.get_type("MaximizeConversions"))
+        campaign.maximize_conversions = client.get_type("MaximizeConversions")
 
-    # Basic URL expansion setting (common default). You can adjust later.
-    campaign.final_url_expansion_opt_out = False
+    # API v23+ đã bỏ final_url_expansion_opt_out khỏi Campaign (giữ tương thích ngược nếu schema cũ có).
+    if hasattr(campaign, "final_url_expansion_opt_out"):
+        campaign.final_url_expansion_opt_out = False
 
-    # 3) Execute budget + campaign as a batch so we can reference budget in campaign.
+    # 3) Execute budget + campaign
     try:
-        # Create budget first.
         budget_response = campaign_budget_service.mutate_campaign_budgets(
             customer_id=customer_id,
             operations=[budget_op.campaign_budget_operation],
         )
         budget_resource_name = budget_response.results[0].resource_name
 
-        # Now create campaign referencing budget.
         campaign.campaign_budget = budget_resource_name
         campaign_response = campaign_service.mutate_campaigns(
             customer_id=customer_id,
@@ -4974,7 +5580,6 @@ def create_performance_max_campaign_for_local_leads(
                 op = client.get_type("CampaignCriterionOperation")
                 crit = op.create
                 crit.campaign = campaign_resource_name
-                # Resource name format: geoTargetConstants/{geo_target_constant_id}
                 crit.location.geo_target_constant = client.get_service(
                     "GeoTargetConstantService"
                 ).geo_target_constant_path(int(geo_id))
@@ -4982,12 +5587,22 @@ def create_performance_max_campaign_for_local_leads(
             if ops:
                 campaign_criterion_service.mutate_campaign_criteria(customer_id=customer_id, operations=ops)
         except GoogleAdsException as ex:
-            # Non-fatal; surface but keep the created campaign.
             raise GoogleAdsHelperError(
                 f"Campaign created, but location targeting failed:\n{_format_googleads_exception(ex)}"
             ) from ex
 
-    # 5) Create minimal AssetGroup + placeholder assets (mock creative)
+    camp_tail_id = _resource_tail_id(campaign_resource_name)
+    if schedule_specs:
+        _apply_campaign_ad_schedules(
+            client,
+            customer_id,
+            campaign_resource_name,
+            camp_tail_id,
+            schedule_specs,
+            replace_existing=False,
+        )
+
+    # 5) Create minimal AssetGroup + text assets
     try:
         asset_group_op = client.get_type("AssetGroupOperation")
         ag = asset_group_op.create
@@ -5071,6 +5686,8 @@ def create_performance_max_campaign_for_local_leads(
         "budget_resource_name": budget_resource_name,
         "campaign_resource_name": campaign_resource_name,
         "asset_group_resource_name": asset_group_resource_name,
+        "positive_geo_target_type": canonical_geo_type,
+        "ad_schedule_count": str(len(schedule_specs)),
     }
 
 
@@ -5094,6 +5711,10 @@ def create_campaign_for_customer(
     max_cpc_ceiling: Optional[float] = None,
     bidding_strategy: Optional[str] = None,
     business_name: str = "Local Service Business",
+    target_search_network: bool = False,
+    target_content_network: bool = False,
+    positive_geo_target_type: str = "PRESENCE",
+    ad_schedules: Optional[Any] = None,
 ) -> CreateCampaignResult:
     """Router tạo campaign theo loại: SEARCH hoặc PERFORMANCE_MAX."""
     ctype = (campaign_type or "").strip().upper().replace("-", "_")
@@ -5114,6 +5735,10 @@ def create_campaign_for_customer(
             bidding_strategy=bidding_strategy,
             geo_target_constant_ids=geo_target_constant_ids,
             enable_campaign=enable_campaign,
+            target_search_network=target_search_network,
+            target_content_network=target_content_network,
+            positive_geo_target_type=positive_geo_target_type,
+            ad_schedules=ad_schedules,
         )
     if ctype in ("PERFORMANCE_MAX", "PMAX", "PERFORMANCEMAX"):
         raw = create_performance_max_campaign_for_local_leads(
@@ -5128,6 +5753,8 @@ def create_campaign_for_customer(
             headlines=headlines,
             long_headlines=long_headlines,
             descriptions=descriptions,
+            positive_geo_target_type=positive_geo_target_type,
+            ad_schedules=ad_schedules,
         )
         cid = normalize_google_ads_customer_id(customer_id)
         return CreateCampaignResult(
@@ -5138,6 +5765,8 @@ def create_campaign_for_customer(
             budget_resource_name=raw["budget_resource_name"],
             status="PAUSED",
             asset_group_resource_name=raw.get("asset_group_resource_name", ""),
+            positive_geo_target_type=raw.get("positive_geo_target_type", ""),
+            ad_schedule_count=int(raw.get("ad_schedule_count", 0) or 0),
         )
     raise GoogleAdsHelperError(
         f"campaign_type không hỗ trợ: {campaign_type!r}. Dùng SEARCH hoặc PERFORMANCE_MAX."

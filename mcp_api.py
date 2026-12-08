@@ -35,7 +35,9 @@ from google_ads_helper import (
     create_campaign_for_customer,
     generate_keyword_ideas,
     add_campaign_extensions,
+    remove_extensions,
     parse_structured_snippet_specs,
+    parse_ad_schedule_specs,
     add_negative_keywords,
     add_search_ad_group_to_campaign,
     add_keywords_to_ad_group,
@@ -44,6 +46,7 @@ from google_ads_helper import (
     update_ad_group,
     update_keyword_bids,
     update_campaign,
+    set_campaign_ad_schedule,
     update_campaign_budget,
     list_responsive_search_ads,
     list_ad_groups_for_customer,
@@ -1276,6 +1279,18 @@ def register_mcp_routes(
                 return None, None, (jsonify({"ok": False, "error": _MCC_ERR}), 400)
         return cid, mcc_id, mcc_resolved_via
 
+    def _parse_optional_bool(raw: Any, default: Optional[bool] = None) -> Optional[bool]:
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
+            return default
+        if isinstance(raw, bool):
+            return raw
+        s = str(raw).strip().lower()
+        if s in ("1", "true", "yes", "on"):
+            return True
+        if s in ("0", "false", "no", "off"):
+            return False
+        raise ValueError(f"Giá trị boolean không hợp lệ: {raw!r}.")
+
     def _parse_string_list(raw: Any) -> list[str]:
         if isinstance(raw, list):
             return [str(x).strip() for x in raw if str(x).strip()]
@@ -1410,6 +1425,18 @@ def register_mcp_routes(
             elif isinstance(raw_kw_json, list):
                 keywords_raw = raw_kw_json
 
+        target_search_network = _parse_optional_bool(body.get("target_search_network"), default=False)
+        target_content_network = _parse_optional_bool(body.get("target_content_network"), default=False)
+        positive_geo_target_type = str(body.get("positive_geo_target_type", "PRESENCE") or "PRESENCE").strip() or "PRESENCE"
+
+        raw_sched = body.get("ad_schedules")
+        if raw_sched in (None, "") and body.get("ad_schedules_json"):
+            raw_sched = body.get("ad_schedules_json")
+        try:
+            ad_schedules = parse_ad_schedule_specs(raw_sched) if raw_sched not in (None, "") else None
+        except GoogleAdsHelperError as e:
+            raise ValueError(str(e)) from e
+
         return {
             "campaign_type": campaign_type,
             "campaign_name": campaign_name,
@@ -1427,6 +1454,10 @@ def register_mcp_routes(
             "descriptions": _parse_string_list(body.get("descriptions")),
             "keywords": _parse_keyword_specs(keywords_raw),
             "business_name": str(body.get("business_name", "") or "").strip() or "Local Service Business",
+            "target_search_network": bool(target_search_network),
+            "target_content_network": bool(target_content_network),
+            "positive_geo_target_type": positive_geo_target_type,
+            "ad_schedules": ad_schedules,
         }
 
     @bp.post("/create_campaign")
@@ -1683,6 +1714,64 @@ def register_mcp_routes(
                         "Structured Snippet: header EN/VI (vd Dịch vụ / Service catalog), "
                         "values 3–10 mục, mỗi mục ≤ 25 ký tự."
                     ),
+                    "result": asdict(result),
+                }
+            )
+        except GoogleAdsHelperError as e:
+            return jsonify({"ok": False, "error": str(e)}), 502
+
+    @bp.post("/remove_extensions")
+    def remove_extensions_route():
+        """Xóa asset extension links (Sitelink / Callout / Structured Snippet / Call) ở cấp customer / campaign / ad_group."""
+        err = _mcp_auth_error_response()
+        if err:
+            return err
+
+        body = request.get_json(silent=True) if request.is_json else {}
+        body = body if isinstance(body, dict) else {}
+
+        resolved = _resolve_customer_mcc_from_request(body)
+        if resolved[0] is None:
+            return resolved[2]
+        cid, mcc_id, mcc_resolved_via = resolved
+
+        level = str(body.get("level", "campaign") or "campaign").strip().lower()
+        campaign_id = "".join(ch for ch in str(body.get("campaign_id", "") or "") if ch.isdigit())
+        ad_group_id = "".join(ch for ch in str(body.get("ad_group_id", "") or "") if ch.isdigit())
+        asset_types = _parse_string_list(body.get("asset_types"))
+        raw_rns = body.get("resource_names")
+        if raw_rns is None and body.get("resource_names_json"):
+            try:
+                raw_rns = json.loads(str(body.get("resource_names_json")))
+            except json.JSONDecodeError as e:
+                return jsonify({"ok": False, "error": f"resource_names_json không hợp lệ: {e}"}), 400
+        resource_names = _parse_string_list(raw_rns) if raw_rns is not None else []
+
+        if not asset_types and not resource_names:
+            return jsonify(
+                {
+                    "ok": False,
+                    "error": "Cần truyền asset_types (vd ['SITELINK','CALLOUT','STRUCTURED_SNIPPET']) hoặc resource_names.",
+                }
+            ), 400
+
+        try:
+            client = build_google_ads_client_for_mcc(mcc_id)
+            result = remove_extensions(
+                client,
+                cid,
+                level=level,
+                campaign_id=campaign_id,
+                ad_group_id=ad_group_id,
+                asset_types=asset_types or None,
+                resource_names=resource_names or None,
+            )
+            return jsonify(
+                {
+                    "ok": True,
+                    "mcc_customer_id": mcc_id,
+                    "mcc_resolved_via": mcc_resolved_via,
+                    "customer_id": cid,
                     "result": asdict(result),
                 }
             )
@@ -2050,7 +2139,7 @@ def register_mcp_routes(
 
     @bp.post("/update_campaign")
     def update_campaign_route():
-        """Cập nhật campaign: tên và/hoặc status (ENABLED / PAUSED / REMOVED)."""
+        """Cập nhật campaign: tên, status, Search Partners, Mạng Hiển thị, vị trí PRESENCE và Lịch quảng cáo."""
         err = _mcp_auth_error_response()
         if err:
             return err
@@ -2066,11 +2155,43 @@ def register_mcp_routes(
         campaign_id = "".join(ch for ch in str(body.get("campaign_id", "") or "") if ch.isdigit())
         campaign_name = str(body.get("campaign_name", "") or "").strip() or None
         status = str(body.get("status", "") or "").strip().upper() or None
+        positive_geo_target_type = str(body.get("positive_geo_target_type", "") or "").strip() or None
+
+        try:
+            target_search_network = _parse_optional_bool(body.get("target_search_network"), default=None)
+            target_content_network = _parse_optional_bool(body.get("target_content_network"), default=None)
+        except ValueError as e:
+            return jsonify({"ok": False, "error": str(e)}), 400
+
+        raw_sched = body.get("ad_schedules")
+        if raw_sched in (None, "") and body.get("ad_schedules_json"):
+            raw_sched = body.get("ad_schedules_json")
+        ad_schedules = None
+        if raw_sched not in (None, ""):
+            try:
+                ad_schedules = parse_ad_schedule_specs(raw_sched)
+            except GoogleAdsHelperError as e:
+                return jsonify({"ok": False, "error": str(e)}), 400
 
         if not campaign_id:
             return jsonify({"ok": False, "error": "Thiếu campaign_id."}), 400
-        if not campaign_name and not status:
-            return jsonify({"ok": False, "error": "Cần ít nhất campaign_name hoặc status."}), 400
+        if (
+            not campaign_name
+            and not status
+            and target_search_network is None
+            and target_content_network is None
+            and not positive_geo_target_type
+            and ad_schedules is None
+        ):
+            return jsonify(
+                {
+                    "ok": False,
+                    "error": (
+                        "Cần ít nhất một field: campaign_name, status, target_search_network, "
+                        "target_content_network, positive_geo_target_type hoặc ad_schedules."
+                    ),
+                }
+            ), 400
         if status and status not in ("ENABLED", "PAUSED", "REMOVED"):
             return jsonify(
                 {"ok": False, "error": "status phải là ENABLED, PAUSED hoặc REMOVED."}
@@ -2084,6 +2205,10 @@ def register_mcp_routes(
                 campaign_id,
                 campaign_name=campaign_name,
                 status=status,
+                target_search_network=target_search_network,
+                target_content_network=target_content_network,
+                positive_geo_target_type=positive_geo_target_type,
+                ad_schedules=ad_schedules,
             )
             return jsonify(
                 {
@@ -2095,6 +2220,55 @@ def register_mcp_routes(
                         "status=REMOVED = xóa vĩnh viễn trên Google Ads (không hoàn tác qua API). "
                         "PAUSED chỉ tạm dừng chi tiêu."
                     ),
+                    "result": asdict(result),
+                }
+            )
+        except GoogleAdsHelperError as e:
+            return jsonify({"ok": False, "error": str(e)}), 502
+
+    @bp.post("/set_ad_schedule")
+    def set_ad_schedule_route():
+        """Cài đặt hoặc thay thế lịch chạy quảng cáo (Ad Schedule) cho campaign."""
+        err = _mcp_auth_error_response()
+        if err:
+            return err
+
+        body = request.get_json(silent=True) if request.is_json else {}
+        body = body if isinstance(body, dict) else {}
+
+        resolved = _resolve_customer_mcc_from_request(body)
+        if resolved[0] is None:
+            return resolved[2]
+        cid, mcc_id, mcc_resolved_via = resolved
+
+        campaign_id = "".join(ch for ch in str(body.get("campaign_id", "") or "") if ch.isdigit())
+        if not campaign_id:
+            return jsonify({"ok": False, "error": "Thiếu campaign_id."}), 400
+
+        raw_sched = body.get("ad_schedules")
+        if raw_sched in (None, "") and body.get("ad_schedules_json"):
+            raw_sched = body.get("ad_schedules_json")
+        try:
+            replace_existing = _parse_optional_bool(body.get("replace_existing"), default=True)
+            schedules = parse_ad_schedule_specs(raw_sched)
+        except (ValueError, GoogleAdsHelperError) as e:
+            return jsonify({"ok": False, "error": str(e)}), 400
+
+        try:
+            client = build_google_ads_client_for_mcc(mcc_id)
+            result = set_campaign_ad_schedule(
+                client,
+                cid,
+                campaign_id,
+                ad_schedules=schedules,
+                replace_existing=bool(replace_existing),
+            )
+            return jsonify(
+                {
+                    "ok": True,
+                    "mcc_customer_id": mcc_id,
+                    "mcc_resolved_via": mcc_resolved_via,
+                    "customer_id": cid,
                     "result": asdict(result),
                 }
             )
