@@ -49,6 +49,8 @@ from google_ads_helper import (
     set_campaign_ad_schedule,
     update_campaign_budget,
     list_responsive_search_ads,
+    get_pmax_asset_groups_for_customer,
+    update_pmax_asset_group,
     list_ad_groups_for_customer,
     list_recommendations_for_customer,
     get_optimization_score,
@@ -363,6 +365,56 @@ def register_mcp_routes(
                     "customer_id": cid,
                     "note": "Snapshot copy RSA hiện tại; không gắn metrics kỳ.",
                     "rows": [asdict(r) for r in rows],
+                }
+            )
+        except GoogleAdsHelperError as e:
+            return jsonify({"ok": False, "error": str(e)}), 502
+
+    @bp.get("/pmax_asset_groups")
+    def pmax_asset_groups():
+        """Đọc chi tiết PMax Asset Group, assets + policy_summary, Search Themes và Campaign Assets."""
+        err = _mcp_auth_error_response()
+        if err:
+            return err
+        cid = normalize_customer_id(request.args.get("customer_id", ""))
+        if not cid:
+            return jsonify({"ok": False, "error": "Thiếu customer_id."}), 400
+        mcc_id, mcc_resolved_via = _resolve_mcc_pair(use_db_lookup=True)
+        if not mcc_id:
+            return jsonify({"ok": False, "error": _MCC_ERR}), 400
+
+        def _digits(name: str) -> str | None:
+            raw = (request.args.get(name) or "").strip()
+            if not raw:
+                return None
+            digits = "".join(ch for ch in raw if ch.isdigit())
+            if not digits:
+                raise ValueError(f"{name} không hợp lệ.")
+            return digits
+
+        try:
+            campaign_id = _digits("campaign_id")
+            asset_group_id = _digits("asset_group_id")
+            include_ca = _parse_optional_bool(request.args.get("include_campaign_assets"), True)
+        except ValueError as e:
+            return jsonify({"ok": False, "error": str(e)}), 400
+
+        try:
+            client = build_google_ads_client_for_mcc(mcc_id)
+            data = get_pmax_asset_groups_for_customer(
+                client,
+                cid,
+                campaign_id=campaign_id,
+                asset_group_id=asset_group_id,
+                include_campaign_assets=bool(include_ca),
+            )
+            return jsonify(
+                {
+                    "ok": True,
+                    "mcc_customer_id": mcc_id,
+                    "mcc_resolved_via": mcc_resolved_via,
+                    "customer_id": cid,
+                    **data,
                 }
             )
         except GoogleAdsHelperError as e:
@@ -2561,5 +2613,92 @@ def register_mcp_routes(
             return jsonify(result), 503
         # Lỗi từng MCC nằm trong results; vẫn trả 200 để app hiển thị chi tiết.
         return jsonify({**result, "ok": True, "all_ok": bool(result.get("ok"))})
+
+    @bp.post("/pmax_asset_group/update")
+    def update_pmax_asset_group_route():
+        """Cập nhật PMax Asset Group (final_urls, path1/path2, text assets, Search Themes, asset_automation_settings)."""
+        err = _mcp_auth_error_response()
+        if err:
+            return err
+
+        body = request.get_json(silent=True) if request.is_json else {}
+        body = body if isinstance(body, dict) else {}
+
+        resolved = _resolve_customer_mcc_from_request(body)
+        if resolved[0] is None:
+            return resolved[2]
+        cid, mcc_id, mcc_resolved_via = resolved
+
+        asset_group_id = "".join(ch for ch in str(body.get("asset_group_id", "") or "") if ch.isdigit())
+        if not asset_group_id:
+            return jsonify({"ok": False, "error": "Thiếu asset_group_id hợp lệ."}), 400
+
+        def _opt_list(key: str) -> Optional[list[str]]:
+            if key not in body or body[key] is None:
+                return None
+            raw = body[key]
+            if isinstance(raw, str) and not raw.strip():
+                return None
+            return _parse_string_list(raw)
+
+        final_urls = _opt_list("final_urls")
+        if final_urls is None and body.get("final_url"):
+            u = str(body.get("final_url") or "").strip()
+            if u:
+                final_urls = [u]
+
+        path1 = str(body["path1"]).strip() if "path1" in body and body["path1"] is not None else None
+        path2 = str(body["path2"]).strip() if "path2" in body and body["path2"] is not None else None
+        status = str(body["status"]).strip() if "status" in body and body["status"] is not None else None
+        business_name = (
+            str(body["business_name"]).strip()
+            if "business_name" in body and body["business_name"] is not None
+            else None
+        )
+
+        headlines = _opt_list("headlines")
+        long_headlines = _opt_list("long_headlines")
+        descriptions = _opt_list("descriptions")
+        remove_asset_group_asset_resource_names = _opt_list("remove_asset_group_asset_resource_names")
+        search_themes = _opt_list("search_themes")
+        remove_signal_resource_names = _opt_list("remove_signal_resource_names")
+
+        try:
+            final_url_expansion = _parse_optional_bool(body.get("final_url_expansion"), None)
+            text_asset_automation = _parse_optional_bool(body.get("text_asset_automation"), None)
+        except ValueError as e:
+            return jsonify({"ok": False, "error": str(e)}), 400
+
+        try:
+            client = build_google_ads_client_for_mcc(mcc_id)
+            result = update_pmax_asset_group(
+                client,
+                cid,
+                asset_group_id,
+                final_urls=final_urls,
+                path1=path1,
+                path2=path2,
+                status=status,
+                business_name=business_name,
+                headlines=headlines,
+                long_headlines=long_headlines,
+                descriptions=descriptions,
+                remove_asset_group_asset_resource_names=remove_asset_group_asset_resource_names,
+                search_themes=search_themes,
+                remove_signal_resource_names=remove_signal_resource_names,
+                final_url_expansion=final_url_expansion,
+                text_asset_automation=text_asset_automation,
+            )
+            return jsonify(
+                {
+                    "ok": True,
+                    "mcc_customer_id": mcc_id,
+                    "mcc_resolved_via": mcc_resolved_via,
+                    "customer_id": cid,
+                    "result": result,
+                }
+            )
+        except GoogleAdsHelperError as e:
+            return jsonify({"ok": False, "error": str(e)}), 502
 
     app.register_blueprint(bp)

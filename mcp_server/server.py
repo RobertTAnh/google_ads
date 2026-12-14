@@ -45,6 +45,8 @@ mcp = FastMCP(
         "Thêm keyword vào ad group có sẵn: ads_add_keywords. "
         "Xóa keyword: ads_remove_keywords. "
         "Đọc copy RSA: ads_get_responsive_search_ads. "
+        "Đọc & kiểm tra chính sách PMax Asset Group: ads_get_pmax_asset_groups. "
+        "Sửa PMax Asset Group (URL, text assets, Search Themes, tắt Mở rộng URL): ads_update_pmax_asset_group. "
         "List ad groups: ads_list_ad_groups. "
         "Pause/đổi tên/xóa hoặc sửa Search Partners, Vị trí PRESENCE, Lịch chạy campaign: ads_update_campaign (status=REMOVED để xóa). "
         "Đổi ngân sách ngày: ads_update_campaign_budget. "
@@ -233,6 +235,115 @@ def ads_get_responsive_search_ads(
     if campaign_id.strip():
         p["campaign_id"] = campaign_id.strip()
     return _get("/mcp/v1/responsive_search_ads", p)
+
+
+@mcp.tool()
+def ads_get_pmax_asset_groups(
+    customer_id: str,
+    mcc_id: str = "",
+    campaign_id: str = "",
+    asset_group_id: str = "",
+    include_campaign_assets: bool = True,
+) -> str:
+    """
+    Đọc chi tiết Nhóm thành phần PMax (Asset Group): final_urls, path1/path2, ad_strength,
+    cài đặt tối ưu hóa URL/văn bản (asset_automation_settings), toàn bộ text/image/video assets
+    kèm policy_summary (trạng thái duyệt & evidences từ chối), Search Themes và Campaign Assets.
+    """
+    p: dict[str, Any] = {"customer_id": customer_id}
+    if mcc_id.strip():
+        p["mcc_id"] = mcc_id.strip()
+    if campaign_id.strip():
+        p["campaign_id"] = campaign_id.strip()
+    if asset_group_id.strip():
+        p["asset_group_id"] = asset_group_id.strip()
+    if not include_campaign_assets:
+        p["include_campaign_assets"] = "false"
+    return _get("/mcp/v1/pmax_asset_groups", p)
+
+
+@mcp.tool()
+def ads_update_pmax_asset_group(
+    customer_id: str,
+    asset_group_id: str,
+    mcc_id: str = "",
+    final_url: str = "",
+    path1: str = "",
+    path2: str = "",
+    status: str = "",
+    business_name: str = "",
+    headlines_json: str = "",
+    long_headlines_json: str = "",
+    descriptions_json: str = "",
+    remove_asset_group_asset_resource_names_json: str = "",
+    search_themes_json: str = "",
+    remove_signal_resource_names_json: str = "",
+    final_url_expansion: str = "",
+    text_asset_automation: str = "",
+    payload_json: str = "",
+) -> str:
+    """
+    Cập nhật PMax Asset Group (lấy asset_group_id từ ads_get_pmax_asset_groups):
+    - final_url, path1, path2, status (ENABLED/PAUSED), business_name (<=25 ký tự)
+    - headlines_json (3-15 Short Headlines <=30), long_headlines_json (1-5 <=90), descriptions_json (2-5 <=90)
+      → thay thế nguyên tử toàn bộ nhóm text cùng loại để không lỗi thiếu số lượng tối thiểu PMax.
+    - remove_asset_group_asset_resource_names_json: mảng resource_name cần gỡ lẻ (ảnh/video/text).
+    - search_themes_json: mảng string thay thế Search Themes; remove_signal_resource_names_json: gỡ signal lẻ.
+    - final_url_expansion / text_asset_automation: "true" | "false" | "" (giữ nguyên).
+    """
+    if payload_json.strip():
+        try:
+            body = json.loads(payload_json)
+        except json.JSONDecodeError as e:
+            return json.dumps({"ok": False, "error": f"payload_json không hợp lệ: {e}"}, ensure_ascii=False)
+        if not isinstance(body, dict):
+            return json.dumps({"ok": False, "error": "payload_json phải là object."}, ensure_ascii=False)
+    else:
+        body: dict[str, Any] = {"customer_id": customer_id, "asset_group_id": asset_group_id}
+        if mcc_id.strip():
+            body["mcc_id"] = mcc_id.strip()
+        if final_url.strip():
+            body["final_url"] = final_url.strip()
+        if path1.strip():
+            body["path1"] = path1.strip()
+        if path2.strip():
+            body["path2"] = path2.strip()
+        if status.strip():
+            body["status"] = status.strip()
+        if business_name.strip():
+            body["business_name"] = business_name.strip()
+        for param_name, json_str in (
+            ("headlines", headlines_json),
+            ("long_headlines", long_headlines_json),
+            ("descriptions", descriptions_json),
+            ("remove_asset_group_asset_resource_names", remove_asset_group_asset_resource_names_json),
+            ("search_themes", search_themes_json),
+            ("remove_signal_resource_names", remove_signal_resource_names_json),
+        ):
+            if json_str.strip():
+                try:
+                    parsed = json.loads(json_str)
+                except json.JSONDecodeError as e:
+                    return json.dumps(
+                        {"ok": False, "error": f"{param_name}_json không hợp lệ: {e}"},
+                        ensure_ascii=False,
+                    )
+                if not isinstance(parsed, list):
+                    return json.dumps(
+                        {"ok": False, "error": f"{param_name}_json phải là JSON array."},
+                        ensure_ascii=False,
+                    )
+                body[param_name] = parsed
+        if final_url_expansion.strip():
+            body["final_url_expansion"] = final_url_expansion.strip()
+        if text_asset_automation.strip():
+            body["text_asset_automation"] = text_asset_automation.strip()
+
+    body.setdefault("customer_id", customer_id)
+    body.setdefault("asset_group_id", asset_group_id)
+    if mcc_id.strip() and "mcc_id" not in body:
+        body["mcc_id"] = mcc_id.strip()
+    return _post("/mcp/v1/pmax_asset_group/update", body)
 
 
 @mcp.tool()

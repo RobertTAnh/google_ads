@@ -6367,3 +6367,794 @@ def generate_keyword_ideas(
     )
     return out
 
+
+def _extract_policy_summary(ps: Any) -> Dict[str, Any]:
+    """Trích xuất policy_summary (approval_status, review_status, policy_topic_entries + evidences)."""
+    if ps is None:
+        return {"approval_status": "", "review_status": "", "policy_topic_entries": []}
+    approval_status = _proto_enum_name(getattr(ps, "approval_status", None))
+    review_status = _proto_enum_name(getattr(ps, "review_status", None))
+    topics: List[Dict[str, Any]] = []
+    for entry in getattr(ps, "policy_topic_entries", []) or []:
+        evidences: List[Dict[str, Any]] = []
+        for ev in getattr(entry, "evidences", []) or []:
+            ev_obj: Dict[str, Any] = {}
+            tl = getattr(ev, "text_list", None)
+            if tl and getattr(tl, "texts", None):
+                texts = [str(t) for t in tl.texts if str(t).strip()]
+                if texts:
+                    ev_obj["texts"] = texts
+            dtl = getattr(ev, "destination_text_list", None)
+            if dtl and getattr(dtl, "destination_texts", None):
+                dtexts = [str(t) for t in dtl.destination_texts if str(t).strip()]
+                if dtexts:
+                    ev_obj["destination_texts"] = dtexts
+            wl = getattr(ev, "website_list", None)
+            if wl and getattr(wl, "websites", None):
+                sites = [str(s) for s in wl.websites if str(s).strip()]
+                if sites:
+                    ev_obj["websites"] = sites
+            lc = getattr(ev, "language_code", None)
+            if lc and str(lc).strip():
+                ev_obj["language_code"] = str(lc).strip()
+            dm = getattr(ev, "destination_mismatch", None)
+            if dm and getattr(dm, "url_types", None):
+                ev_obj["destination_mismatch"] = [_proto_enum_name(u) for u in dm.url_types]
+            dnw = getattr(ev, "destination_not_working", None)
+            if dnw and getattr(dnw, "expanded_url", None):
+                ev_obj["destination_not_working"] = str(dnw.expanded_url)
+            if ev_obj:
+                evidences.append(ev_obj)
+        topic_name = str(getattr(entry, "topic", "") or "")
+        topic_type = _proto_enum_name(getattr(entry, "type_", None))
+        if topic_name or topic_type or evidences:
+            topics.append(
+                {
+                    "topic": topic_name,
+                    "type": topic_type,
+                    "evidences": evidences,
+                }
+            )
+    return {
+        "approval_status": approval_status,
+        "review_status": review_status,
+        "policy_topic_entries": topics,
+    }
+
+
+def _is_policy_flagged(policy_summary: Dict[str, Any], primary_status: str = "") -> bool:
+    approval = str(policy_summary.get("approval_status") or "").upper()
+    if approval and approval not in ("APPROVED", "UNSPECIFIED", "UNKNOWN"):
+        return True
+    if policy_summary.get("policy_topic_entries"):
+        return True
+    ps = str(primary_status or "").upper()
+    if ps in ("NOT_ELIGIBLE", "LIMITED", "PENDING"):
+        return True
+    return False
+
+
+def get_pmax_asset_groups_for_customer(
+    client: GoogleAdsClient,
+    customer_id: str,
+    *,
+    campaign_id: Optional[str] = None,
+    asset_group_id: Optional[str] = None,
+    include_campaign_assets: bool = True,
+) -> Dict[str, Any]:
+    """
+    Đọc chi tiết Asset Group PMax (final_urls, path1/path2, ad_strength,
+    asset_automation_settings, toàn bộ text/image/video assets + policy_summary,
+    Search Themes / Audience signals và Campaign Assets).
+    """
+    cid = normalize_google_ads_customer_id(customer_id)
+    if not cid:
+        raise GoogleAdsHelperError("customer_id hợp lệ là bắt buộc.")
+
+    cap_id = str(campaign_id or "").strip().replace("-", "")
+    ag_id = str(asset_group_id or "").strip().replace("-", "")
+    if cap_id and not cap_id.isdigit():
+        raise GoogleAdsHelperError("campaign_id không hợp lệ.")
+    if ag_id and not ag_id.isdigit():
+        raise GoogleAdsHelperError("asset_group_id không hợp lệ.")
+
+    where_parts: List[str] = []
+    if cap_id:
+        where_parts.append(f"AND campaign.id = {cap_id}")
+    if ag_id:
+        where_parts.append(f"AND asset_group.id = {ag_id}")
+    where_extra = "\n          ".join(where_parts)
+
+    ga_service = client.get_service("GoogleAdsService")
+
+    q_ag = f"""
+        SELECT
+          campaign.id,
+          campaign.name,
+          campaign.status,
+          campaign.advertising_channel_type,
+          campaign.asset_automation_settings,
+          campaign.brand_guidelines_enabled,
+          asset_group.id,
+          asset_group.resource_name,
+          asset_group.name,
+          asset_group.status,
+          asset_group.primary_status,
+          asset_group.primary_status_reasons,
+          asset_group.final_urls,
+          asset_group.path1,
+          asset_group.path2,
+          asset_group.ad_strength
+        FROM asset_group
+        WHERE asset_group.status != REMOVED
+          {where_extra}
+        ORDER BY campaign.id, asset_group.id
+    """.strip()
+
+    ag_map: Dict[str, Dict[str, Any]] = {}
+    campaign_ids_seen: List[str] = []
+    try:
+        for batch in ga_service.search_stream(customer_id=cid, query=q_ag):
+            for r in batch.results:
+                ag = r.asset_group
+                camp = r.campaign
+                this_ag_id = str(ag.id)
+                this_cap_id = str(camp.id)
+                if this_cap_id not in campaign_ids_seen:
+                    campaign_ids_seen.append(this_cap_id)
+                auto_settings = [
+                    {
+                        "type": _proto_enum_name(getattr(s, "asset_automation_type", None)),
+                        "status": _proto_enum_name(getattr(s, "asset_automation_status", None)),
+                    }
+                    for s in (getattr(camp, "asset_automation_settings", None) or [])
+                ]
+                ag_map[this_ag_id] = {
+                    "campaign_id": this_cap_id,
+                    "campaign_name": str(camp.name or ""),
+                    "campaign_status": _proto_enum_name(getattr(camp, "status", None)),
+                    "advertising_channel_type": _proto_enum_name(getattr(camp, "advertising_channel_type", None)),
+                    "brand_guidelines_enabled": bool(getattr(camp, "brand_guidelines_enabled", False)),
+                    "asset_automation_settings": auto_settings,
+                    "asset_group_id": this_ag_id,
+                    "resource_name": str(ag.resource_name or ""),
+                    "name": str(ag.name or ""),
+                    "status": _proto_enum_name(getattr(ag, "status", None)),
+                    "primary_status": _proto_enum_name(getattr(ag, "primary_status", None)),
+                    "primary_status_reasons": [
+                        _proto_enum_name(x) for x in (getattr(ag, "primary_status_reasons", None) or [])
+                    ],
+                    "final_urls": [str(u) for u in (getattr(ag, "final_urls", None) or []) if str(u).strip()],
+                    "path1": str(getattr(ag, "path1", "") or ""),
+                    "path2": str(getattr(ag, "path2", "") or ""),
+                    "ad_strength": _proto_enum_name(getattr(ag, "ad_strength", None)),
+                    "assets": [],
+                    "search_themes": [],
+                    "audiences": [],
+                }
+    except GoogleAdsException as ex:
+        raise GoogleAdsHelperError(
+            f"Google Ads API error (asset_group) for customer {cid}:\n{_format_googleads_exception(ex)}"
+        ) from ex
+    except (google_api_exceptions.GoogleAPICallError, google_api_exceptions.RetryError) as ex:
+        raise GoogleAdsHelperError(f"Transport error (asset_group) for customer {cid}: {ex}") from ex
+
+    policy_issues: List[Dict[str, Any]] = []
+    for ag_obj in ag_map.values():
+        if str(ag_obj["primary_status"]).upper() in ("NOT_ELIGIBLE", "LIMITED", "PENDING"):
+            policy_issues.append(
+                {
+                    "scope": "ASSET_GROUP",
+                    "campaign_id": ag_obj["campaign_id"],
+                    "asset_group_id": ag_obj["asset_group_id"],
+                    "name": ag_obj["name"],
+                    "primary_status": ag_obj["primary_status"],
+                    "primary_status_reasons": ag_obj["primary_status_reasons"],
+                }
+            )
+
+    if ag_map:
+        q_aga = f"""
+            SELECT
+              campaign.id,
+              asset_group.id,
+              asset_group_asset.resource_name,
+              asset_group_asset.field_type,
+              asset_group_asset.status,
+              asset_group_asset.primary_status,
+              asset_group_asset.primary_status_reasons,
+              asset_group_asset.policy_summary.approval_status,
+              asset_group_asset.policy_summary.review_status,
+              asset_group_asset.policy_summary.policy_topic_entries,
+              asset_group_asset.source,
+              asset.id,
+              asset.name,
+              asset.type,
+              asset.source,
+              asset.text_asset.text,
+              asset.image_asset.full_size.url,
+              asset.youtube_video_asset.youtube_video_id,
+              asset.call_to_action_asset.call_to_action,
+              asset.policy_summary.approval_status,
+              asset.policy_summary.policy_topic_entries
+            FROM asset_group_asset
+            WHERE asset_group_asset.status != REMOVED
+              {where_extra}
+        """.strip()
+        try:
+            for batch in ga_service.search_stream(customer_id=cid, query=q_aga):
+                for r in batch.results:
+                    this_ag_id = str(r.asset_group.id)
+                    if this_ag_id not in ag_map:
+                        continue
+                    aga = r.asset_group_asset
+                    a = r.asset
+                    aga_ps = _extract_policy_summary(getattr(aga, "policy_summary", None))
+                    a_ps = _extract_policy_summary(getattr(a, "policy_summary", None))
+                    primary_status = _proto_enum_name(getattr(aga, "primary_status", None))
+                    primary_reasons = [
+                        _proto_enum_name(x) for x in (getattr(aga, "primary_status_reasons", None) or [])
+                    ]
+                    item = {
+                        "resource_name": str(aga.resource_name or ""),
+                        "asset_id": str(a.id),
+                        "asset_name": str(a.name or ""),
+                        "asset_type": _proto_enum_name(getattr(a, "type_", None)),
+                        "field_type": _proto_enum_name(getattr(aga, "field_type", None)),
+                        "status": _proto_enum_name(getattr(aga, "status", None)),
+                        "source": _proto_enum_name(getattr(aga, "source", None)),
+                        "primary_status": primary_status,
+                        "primary_status_reasons": primary_reasons,
+                        "text": str(getattr(getattr(a, "text_asset", None), "text", "") or ""),
+                        "image_url": str(
+                            getattr(getattr(getattr(a, "image_asset", None), "full_size", None), "url", "") or ""
+                        ),
+                        "youtube_video_id": str(
+                            getattr(getattr(a, "youtube_video_asset", None), "youtube_video_id", "") or ""
+                        ),
+                        "call_to_action": _proto_enum_name(
+                            getattr(getattr(a, "call_to_action_asset", None), "call_to_action", None)
+                        ),
+                        "policy_summary": aga_ps,
+                        "asset_policy_summary": a_ps,
+                    }
+                    ag_map[this_ag_id]["assets"].append(item)
+                    if _is_policy_flagged(aga_ps, primary_status) or _is_policy_flagged(a_ps):
+                        policy_issues.append(
+                            {
+                                "scope": "ASSET_GROUP_ASSET",
+                                "campaign_id": str(r.campaign.id),
+                                "asset_group_id": this_ag_id,
+                                "field_type": item["field_type"],
+                                "asset_id": item["asset_id"],
+                                "resource_name": item["resource_name"],
+                                "text": item["text"],
+                                "image_url": item["image_url"],
+                                "youtube_video_id": item["youtube_video_id"],
+                                "primary_status": primary_status,
+                                "primary_status_reasons": primary_reasons,
+                                "policy_summary": aga_ps,
+                                "asset_policy_summary": a_ps,
+                            }
+                        )
+        except GoogleAdsException as ex:
+            raise GoogleAdsHelperError(
+                f"Google Ads API error (asset_group_asset) for customer {cid}:\n{_format_googleads_exception(ex)}"
+            ) from ex
+        except (google_api_exceptions.GoogleAPICallError, google_api_exceptions.RetryError) as ex:
+            raise GoogleAdsHelperError(f"Transport error (asset_group_asset) for customer {cid}: {ex}") from ex
+
+        sig_where = " AND ".join(
+            p.replace("AND ", "", 1) for p in where_parts
+        )
+        sig_where_clause = f"WHERE {sig_where}" if sig_where else ""
+        q_sig = f"""
+            SELECT
+              campaign.id,
+              asset_group.id,
+              asset_group_signal.resource_name,
+              asset_group_signal.approval_status,
+              asset_group_signal.disapproval_reasons,
+              asset_group_signal.search_theme.text,
+              asset_group_signal.audience.audience
+            FROM asset_group_signal
+            {sig_where_clause}
+        """.strip()
+        try:
+            for batch in ga_service.search_stream(customer_id=cid, query=q_sig):
+                for r in batch.results:
+                    this_ag_id = str(r.asset_group.id)
+                    if this_ag_id not in ag_map:
+                        continue
+                    sig = r.asset_group_signal
+                    approval = _proto_enum_name(getattr(sig, "approval_status", None))
+                    reasons = [str(x) for x in (getattr(sig, "disapproval_reasons", None) or []) if str(x).strip()]
+                    st_text = str(getattr(getattr(sig, "search_theme", None), "text", "") or "").strip()
+                    aud_rn = str(getattr(getattr(sig, "audience", None), "audience", "") or "").strip()
+                    sig_obj = {
+                        "resource_name": str(sig.resource_name or ""),
+                        "approval_status": approval,
+                        "disapproval_reasons": reasons,
+                    }
+                    if st_text:
+                        sig_obj["text"] = st_text
+                        ag_map[this_ag_id]["search_themes"].append(sig_obj)
+                    elif aud_rn:
+                        sig_obj["audience"] = aud_rn
+                        ag_map[this_ag_id]["audiences"].append(sig_obj)
+                    if (approval and approval not in ("APPROVED", "UNSPECIFIED", "UNKNOWN")) or reasons:
+                        policy_issues.append(
+                            {
+                                "scope": "ASSET_GROUP_SIGNAL",
+                                "campaign_id": str(r.campaign.id),
+                                "asset_group_id": this_ag_id,
+                                "resource_name": sig_obj["resource_name"],
+                                "text": st_text or aud_rn,
+                                "approval_status": approval,
+                                "disapproval_reasons": reasons,
+                            }
+                        )
+        except GoogleAdsException as ex:
+            raise GoogleAdsHelperError(
+                f"Google Ads API error (asset_group_signal) for customer {cid}:\n{_format_googleads_exception(ex)}"
+            ) from ex
+        except (google_api_exceptions.GoogleAPICallError, google_api_exceptions.RetryError) as ex:
+            raise GoogleAdsHelperError(f"Transport error (asset_group_signal) for customer {cid}: {ex}") from ex
+
+    campaign_assets_by_campaign: Dict[str, List[Dict[str, Any]]] = {}
+    if include_campaign_assets and campaign_ids_seen:
+        ids_csv = ", ".join(campaign_ids_seen)
+        q_ca = f"""
+            SELECT
+              campaign.id,
+              campaign_asset.resource_name,
+              campaign_asset.field_type,
+              campaign_asset.status,
+              campaign_asset.source,
+              campaign_asset.primary_status,
+              campaign_asset.primary_status_reasons,
+              asset.id,
+              asset.name,
+              asset.type,
+              asset.final_urls,
+              asset.sitelink_asset.link_text,
+              asset.sitelink_asset.description1,
+              asset.sitelink_asset.description2,
+              asset.callout_asset.callout_text,
+              asset.structured_snippet_asset.header,
+              asset.structured_snippet_asset.values,
+              asset.call_asset.phone_number,
+              asset.text_asset.text,
+              asset.image_asset.full_size.url,
+              asset.policy_summary.approval_status,
+              asset.policy_summary.policy_topic_entries
+            FROM campaign_asset
+            WHERE campaign_asset.status != REMOVED
+              AND campaign.id IN ({ids_csv})
+        """.strip()
+        try:
+            for batch in ga_service.search_stream(customer_id=cid, query=q_ca):
+                for r in batch.results:
+                    this_cap_id = str(r.campaign.id)
+                    ca = r.campaign_asset
+                    a = r.asset
+                    a_ps = _extract_policy_summary(getattr(a, "policy_summary", None))
+                    primary_status = _proto_enum_name(getattr(ca, "primary_status", None))
+                    primary_reasons = [
+                        _proto_enum_name(x) for x in (getattr(ca, "primary_status_reasons", None) or [])
+                    ]
+                    sl = getattr(a, "sitelink_asset", None)
+                    co = getattr(a, "callout_asset", None)
+                    sn = getattr(a, "structured_snippet_asset", None)
+                    call = getattr(a, "call_asset", None)
+                    item = {
+                        "resource_name": str(ca.resource_name or ""),
+                        "field_type": _proto_enum_name(getattr(ca, "field_type", None)),
+                        "status": _proto_enum_name(getattr(ca, "status", None)),
+                        "source": _proto_enum_name(getattr(ca, "source", None)),
+                        "primary_status": primary_status,
+                        "primary_status_reasons": primary_reasons,
+                        "asset_id": str(a.id),
+                        "asset_name": str(a.name or ""),
+                        "asset_type": _proto_enum_name(getattr(a, "type_", None)),
+                        "final_urls": [str(u) for u in (getattr(a, "final_urls", None) or []) if str(u).strip()],
+                        "sitelink": (
+                            {
+                                "link_text": str(getattr(sl, "link_text", "") or ""),
+                                "description1": str(getattr(sl, "description1", "") or ""),
+                                "description2": str(getattr(sl, "description2", "") or ""),
+                            }
+                            if sl and getattr(sl, "link_text", "")
+                            else None
+                        ),
+                        "callout_text": str(getattr(co, "callout_text", "") or "") if co else "",
+                        "structured_snippet": (
+                            {
+                                "header": str(getattr(sn, "header", "") or ""),
+                                "values": [str(v) for v in (getattr(sn, "values", None) or [])],
+                            }
+                            if sn and getattr(sn, "header", "")
+                            else None
+                        ),
+                        "phone_number": str(getattr(call, "phone_number", "") or "") if call else "",
+                        "text": str(getattr(getattr(a, "text_asset", None), "text", "") or ""),
+                        "image_url": str(
+                            getattr(getattr(getattr(a, "image_asset", None), "full_size", None), "url", "") or ""
+                        ),
+                        "policy_summary": a_ps,
+                    }
+                    campaign_assets_by_campaign.setdefault(this_cap_id, []).append(item)
+                    if _is_policy_flagged(a_ps, primary_status):
+                        policy_issues.append(
+                            {
+                                "scope": "CAMPAIGN_ASSET",
+                                "campaign_id": this_cap_id,
+                                "field_type": item["field_type"],
+                                "asset_id": item["asset_id"],
+                                "resource_name": item["resource_name"],
+                                "final_urls": item["final_urls"],
+                                "sitelink": item["sitelink"],
+                                "callout_text": item["callout_text"],
+                                "structured_snippet": item["structured_snippet"],
+                                "text": item["text"],
+                                "primary_status": primary_status,
+                                "primary_status_reasons": primary_reasons,
+                                "policy_summary": a_ps,
+                            }
+                        )
+        except GoogleAdsException as ex:
+            raise GoogleAdsHelperError(
+                f"Google Ads API error (campaign_asset) for customer {cid}:\n{_format_googleads_exception(ex)}"
+            ) from ex
+        except (google_api_exceptions.GoogleAPICallError, google_api_exceptions.RetryError) as ex:
+            raise GoogleAdsHelperError(f"Transport error (campaign_asset) for customer {cid}: {ex}") from ex
+
+    asset_groups = list(ag_map.values())
+    return {
+        "asset_groups": asset_groups,
+        "campaign_assets_by_campaign": campaign_assets_by_campaign,
+        "policy_issues": policy_issues,
+        "summary": {
+            "asset_group_count": len(asset_groups),
+            "policy_issue_count": len(policy_issues),
+        },
+    }
+
+
+def update_pmax_asset_group(
+    client: GoogleAdsClient,
+    customer_id: str,
+    asset_group_id: str,
+    *,
+    final_urls: Optional[List[str]] = None,
+    path1: Optional[str] = None,
+    path2: Optional[str] = None,
+    status: Optional[str] = None,
+    business_name: Optional[str] = None,
+    headlines: Optional[List[str]] = None,
+    long_headlines: Optional[List[str]] = None,
+    descriptions: Optional[List[str]] = None,
+    remove_asset_group_asset_resource_names: Optional[List[str]] = None,
+    search_themes: Optional[List[str]] = None,
+    remove_signal_resource_names: Optional[List[str]] = None,
+    final_url_expansion: Optional[bool] = None,
+    text_asset_automation: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """
+    Cập nhật PMax Asset Group (final_urls, path1/path2, status, thay thế nguyên tử
+    HEADLINE/LONG_HEADLINE/DESCRIPTION/BUSINESS_NAME, cập nhật Search Themes, và
+    bật/tắt asset_automation_settings như Final URL expansion / Text customization).
+    """
+    cid = normalize_google_ads_customer_id(customer_id)
+    ag_id = str(asset_group_id or "").strip().replace("-", "")
+    if not cid or not ag_id.isdigit():
+        raise GoogleAdsHelperError("customer_id và asset_group_id hợp lệ là bắt buộc.")
+
+    ga_service = client.get_service("GoogleAdsService")
+    q_lookup = f"""
+        SELECT
+          campaign.id,
+          campaign.resource_name,
+          campaign.asset_automation_settings,
+          asset_group.id,
+          asset_group.resource_name
+        FROM asset_group
+        WHERE asset_group.id = {ag_id}
+          AND asset_group.status != REMOVED
+        LIMIT 1
+    """.strip()
+    camp_id = ""
+    camp_rn = ""
+    ag_rn = ""
+    existing_auto: Dict[int, int] = {}
+    try:
+        for batch in ga_service.search_stream(customer_id=cid, query=q_lookup):
+            for r in batch.results:
+                camp_id = str(r.campaign.id)
+                camp_rn = str(r.campaign.resource_name or "")
+                ag_rn = str(r.asset_group.resource_name or "")
+                for s in (getattr(r.campaign, "asset_automation_settings", None) or []):
+                    t_val = int(getattr(s, "asset_automation_type", 0) or 0)
+                    s_val = int(getattr(s, "asset_automation_status", 0) or 0)
+                    if t_val:
+                        existing_auto[t_val] = s_val
+    except GoogleAdsException as ex:
+        raise GoogleAdsHelperError(
+            f"Google Ads API error looking up asset_group {ag_id}:\n{_format_googleads_exception(ex)}"
+        ) from ex
+    except (google_api_exceptions.GoogleAPICallError, google_api_exceptions.RetryError) as ex:
+        raise GoogleAdsHelperError(f"Transport error looking up asset_group {ag_id}: {ex}") from ex
+
+    if not ag_rn:
+        raise GoogleAdsHelperError(f"Không tìm thấy asset_group_id={ag_id} trên customer {cid}.")
+
+    updated_fields: List[str] = []
+
+    # 1) Update AssetGroup metadata (final_urls, path1, path2, status)
+    ag_op = client.get_type("AssetGroupOperation")
+    ag_upd = ag_op.update
+    ag_upd.resource_name = ag_rn
+    ag_mask: List[str] = []
+    if final_urls is not None:
+        cleaned_urls = [str(u).strip() for u in final_urls if str(u).strip()]
+        if not cleaned_urls:
+            raise GoogleAdsHelperError("final_urls không được rỗng.")
+        for u in cleaned_urls:
+            ag_upd.final_urls.append(u)
+        ag_mask.append("final_urls")
+    if path1 is not None:
+        p1 = str(path1).strip()
+        if len(p1) > 15:
+            raise GoogleAdsHelperError(f"path1 vượt 15 ký tự ({len(p1)}): {p1!r}")
+        ag_upd.path1 = p1
+        ag_mask.append("path1")
+    if path2 is not None:
+        p2 = str(path2).strip()
+        if len(p2) > 15:
+            raise GoogleAdsHelperError(f"path2 vượt 15 ký tự ({len(p2)}): {p2!r}")
+        ag_upd.path2 = p2
+        ag_mask.append("path2")
+    if status is not None and str(status).strip():
+        st_name = str(status).strip().upper()
+        st_enum = client.enums.AssetGroupStatusEnum
+        st_val = getattr(st_enum, st_name, None)
+        if st_val is None or st_name not in ("ENABLED", "PAUSED"):
+            raise GoogleAdsHelperError(f"status AssetGroup không hợp lệ: {status!r}. Dùng ENABLED hoặc PAUSED.")
+        ag_upd.status = st_val
+        ag_mask.append("status")
+
+    if ag_mask:
+        ag_op.update_mask.CopyFrom(FieldMask(paths=ag_mask))
+        ag_service = client.get_service("AssetGroupService")
+        try:
+            ag_service.mutate_asset_groups(customer_id=cid, operations=[ag_op])
+        except GoogleAdsException as ex:
+            raise GoogleAdsHelperError(
+                f"Google Ads API error updating AssetGroup {ag_id}:\n{_format_googleads_exception(ex)}"
+            ) from ex
+        updated_fields.extend(ag_mask)
+
+    # 2) Atomic replacement of AssetGroupAssets (text / business_name) + explicit removals
+    replace_specs: List[Tuple[str, List[str]]] = []
+    if headlines is not None:
+        h_clean = [str(x).strip() for x in headlines if str(x).strip()]
+        if len(h_clean) < 3 or len(h_clean) > 15:
+            raise GoogleAdsHelperError("PMax headlines phải có từ 3 đến 15 dòng.")
+        for t in h_clean:
+            if len(t) > 30:
+                raise GoogleAdsHelperError(f"Short Headline vượt 30 ký tự ({len(t)}): {t!r}")
+        replace_specs.append(("HEADLINE", h_clean))
+    if long_headlines is not None:
+        lh_clean = [str(x).strip() for x in long_headlines if str(x).strip()]
+        if len(lh_clean) < 1 or len(lh_clean) > 5:
+            raise GoogleAdsHelperError("PMax long_headlines phải có từ 1 đến 5 dòng.")
+        for t in lh_clean:
+            if len(t) > 90:
+                raise GoogleAdsHelperError(f"Long Headline vượt 90 ký tự ({len(t)}): {t!r}")
+        replace_specs.append(("LONG_HEADLINE", lh_clean))
+    if descriptions is not None:
+        d_clean = [str(x).strip() for x in descriptions if str(x).strip()]
+        if len(d_clean) < 2 or len(d_clean) > 5:
+            raise GoogleAdsHelperError("PMax descriptions phải có từ 2 đến 5 dòng.")
+        for t in d_clean:
+            if len(t) > 90:
+                raise GoogleAdsHelperError(f"Description vượt 90 ký tự ({len(t)}): {t!r}")
+        replace_specs.append(("DESCRIPTION", d_clean))
+    if business_name is not None and str(business_name).strip():
+        bn = str(business_name).strip()
+        if len(bn) > 25:
+            raise GoogleAdsHelperError(f"business_name vượt 25 ký tự ({len(bn)}): {bn!r}")
+        replace_specs.append(("BUSINESS_NAME", [bn]))
+
+    explicit_removals = [
+        str(x).strip() for x in (remove_asset_group_asset_resource_names or []) if str(x).strip()
+    ]
+    created_asset_links: List[str] = []
+    removed_asset_links: List[str] = []
+
+    if replace_specs or explicit_removals:
+        field_enum = client.enums.AssetFieldTypeEnum
+        replace_field_names = {ft for ft, _ in replace_specs}
+        to_remove_rns: List[str] = list(explicit_removals)
+        if replace_field_names:
+            q_existing_aga = f"""
+                SELECT
+                  asset_group_asset.resource_name,
+                  asset_group_asset.field_type
+                FROM asset_group_asset
+                WHERE asset_group.id = {ag_id}
+                  AND asset_group_asset.status != REMOVED
+            """.strip()
+            try:
+                for batch in ga_service.search_stream(customer_id=cid, query=q_existing_aga):
+                    for r in batch.results:
+                        ft_name = _proto_enum_name(getattr(r.asset_group_asset, "field_type", None))
+                        rn = str(r.asset_group_asset.resource_name or "")
+                        if ft_name in replace_field_names and rn and rn not in to_remove_rns:
+                            to_remove_rns.append(rn)
+            except GoogleAdsException as ex:
+                raise GoogleAdsHelperError(
+                    f"Google Ads API error querying existing AssetGroupAssets:\n{_format_googleads_exception(ex)}"
+                ) from ex
+
+        new_asset_rns_by_ft: List[Tuple[str, List[str]]] = []
+        if replace_specs:
+            asset_service = client.get_service("AssetService")
+            asset_ops: List[Any] = []
+            flat_ft: List[str] = []
+            for ft_name, texts in replace_specs:
+                for txt in texts:
+                    aop = client.get_type("AssetOperation")
+                    aop.create.text_asset.text = txt
+                    asset_ops.append(aop)
+                    flat_ft.append(ft_name)
+            try:
+                a_resp = asset_service.mutate_assets(customer_id=cid, operations=asset_ops)
+            except GoogleAdsException as ex:
+                raise GoogleAdsHelperError(
+                    f"Google Ads API error creating text assets:\n{_format_googleads_exception(ex)}"
+                ) from ex
+            grouped: Dict[str, List[str]] = {}
+            for ft_name, res in zip(flat_ft, a_resp.results):
+                grouped.setdefault(ft_name, []).append(str(res.resource_name))
+            for ft_name, _ in replace_specs:
+                new_asset_rns_by_ft.append((ft_name, grouped.get(ft_name, [])))
+
+        aga_ops: List[Any] = []
+        for rn in to_remove_rns:
+            op = client.get_type("AssetGroupAssetOperation")
+            op.remove = rn
+            aga_ops.append(op)
+        for ft_name, asset_rns in new_asset_rns_by_ft:
+            ft_val = getattr(field_enum, ft_name)
+            for asset_rn in asset_rns:
+                op = client.get_type("AssetGroupAssetOperation")
+                op.create.asset_group = ag_rn
+                op.create.asset = asset_rn
+                op.create.field_type = ft_val
+                aga_ops.append(op)
+
+        if aga_ops:
+            aga_service = client.get_service("AssetGroupAssetService")
+            try:
+                aga_resp = aga_service.mutate_asset_group_assets(customer_id=cid, operations=aga_ops)
+            except GoogleAdsException as ex:
+                raise GoogleAdsHelperError(
+                    f"Google Ads API error mutating AssetGroupAssets:\n{_format_googleads_exception(ex)}"
+                ) from ex
+            n_rem = len(to_remove_rns)
+            for idx, res in enumerate(aga_resp.results):
+                if idx < n_rem:
+                    removed_asset_links.append(str(res.resource_name))
+                else:
+                    created_asset_links.append(str(res.resource_name))
+            for ft_name, _ in replace_specs:
+                updated_fields.append(ft_name.lower())
+            if explicit_removals:
+                updated_fields.append("removed_asset_links")
+
+    # 3) Search Themes / Signal removals
+    sig_removals = [str(x).strip() for x in (remove_signal_resource_names or []) if str(x).strip()]
+    search_theme_count: Optional[int] = None
+    if search_themes is not None or sig_removals:
+        sig_ops: List[Any] = []
+        to_rem_sig: List[str] = list(sig_removals)
+        cleaned_themes: List[str] = []
+        if search_themes is not None:
+            cleaned_themes = [str(x).strip() for x in search_themes if str(x).strip()]
+            q_sig = f"""
+                SELECT
+                  asset_group_signal.resource_name,
+                  asset_group_signal.search_theme.text
+                FROM asset_group_signal
+                WHERE asset_group.id = {ag_id}
+            """.strip()
+            try:
+                for batch in ga_service.search_stream(customer_id=cid, query=q_sig):
+                    for r in batch.results:
+                        st_txt = str(getattr(getattr(r.asset_group_signal, "search_theme", None), "text", "") or "").strip()
+                        rn = str(r.asset_group_signal.resource_name or "")
+                        if st_txt and rn and rn not in to_rem_sig:
+                            to_rem_sig.append(rn)
+            except GoogleAdsException as ex:
+                raise GoogleAdsHelperError(
+                    f"Google Ads API error querying AssetGroupSignals:\n{_format_googleads_exception(ex)}"
+                ) from ex
+
+        for rn in to_rem_sig:
+            sop = client.get_type("AssetGroupSignalOperation")
+            sop.remove = rn
+            sig_ops.append(sop)
+        for theme in cleaned_themes:
+            sop = client.get_type("AssetGroupSignalOperation")
+            sop.create.asset_group = ag_rn
+            sop.create.search_theme.text = theme
+            sig_ops.append(sop)
+
+        if sig_ops:
+            sig_service = client.get_service("AssetGroupSignalService")
+            try:
+                sig_service.mutate_asset_group_signals(customer_id=cid, operations=sig_ops)
+            except GoogleAdsException as ex:
+                raise GoogleAdsHelperError(
+                    f"Google Ads API error mutating AssetGroupSignals:\n{_format_googleads_exception(ex)}"
+                ) from ex
+            if search_themes is not None:
+                search_theme_count = len(cleaned_themes)
+                updated_fields.append("search_themes")
+            if sig_removals:
+                updated_fields.append("removed_signals")
+
+    # 4) Campaign-level PMax asset automation settings (Final URL expansion / Text customization)
+    automation_out: List[Dict[str, str]] = []
+    if final_url_expansion is not None or text_asset_automation is not None:
+        aat_enum = client.enums.AssetAutomationTypeEnum
+        aas_enum = client.enums.AssetAutomationStatusEnum
+        if final_url_expansion is not None:
+            existing_auto[int(aat_enum.FINAL_URL_EXPANSION_TEXT_ASSET_AUTOMATION)] = (
+                int(aas_enum.OPTED_IN) if final_url_expansion else int(aas_enum.OPTED_OUT)
+            )
+        if text_asset_automation is not None:
+            existing_auto[int(aat_enum.TEXT_ASSET_AUTOMATION)] = (
+                int(aas_enum.OPTED_IN) if text_asset_automation else int(aas_enum.OPTED_OUT)
+            )
+
+        camp_service = client.get_service("CampaignService")
+        cop = client.get_type("CampaignOperation")
+        cop.update.resource_name = camp_rn
+        for t_int, s_int in sorted(existing_auto.items()):
+            setting = type(cop.update).AssetAutomationSetting()
+            setting.asset_automation_type = t_int
+            setting.asset_automation_status = s_int
+            cop.update.asset_automation_settings.append(setting)
+            automation_out.append(
+                {
+                    "type": _proto_enum_name(aat_enum(t_int)),
+                    "status": _proto_enum_name(aas_enum(s_int)),
+                }
+            )
+        cop.update_mask.CopyFrom(FieldMask(paths=["asset_automation_settings"]))
+        try:
+            camp_service.mutate_campaigns(customer_id=cid, operations=[cop])
+        except GoogleAdsException as ex:
+            raise GoogleAdsHelperError(
+                f"Google Ads API error updating campaign asset_automation_settings:\n{_format_googleads_exception(ex)}"
+            ) from ex
+        updated_fields.append("asset_automation_settings")
+
+    if not updated_fields:
+        raise GoogleAdsHelperError("Không có trường nào được truyền để cập nhật Asset Group PMax.")
+
+    return {
+        "customer_id": cid,
+        "campaign_id": camp_id,
+        "asset_group_id": ag_id,
+        "asset_group_resource_name": ag_rn,
+        "updated_fields": updated_fields,
+        "removed_asset_links_count": len(removed_asset_links),
+        "created_asset_links_count": len(created_asset_links),
+        "search_theme_count": search_theme_count,
+        "asset_automation_settings": automation_out,
+    }
+
+
