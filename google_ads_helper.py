@@ -7059,9 +7059,20 @@ def update_pmax_asset_group(
     if search_themes is not None or sig_removals:
         sig_ops: List[Any] = []
         to_rem_sig: List[str] = list(sig_removals)
-        cleaned_themes: List[str] = []
+        to_create_themes: List[str] = []
+        deduped_themes: List[str] = []
         if search_themes is not None:
-            cleaned_themes = [str(x).strip() for x in search_themes if str(x).strip()]
+            desired_by_norm: Dict[str, str] = {}
+            for raw_t in search_themes:
+                t = str(raw_t).strip()
+                if not t:
+                    continue
+                norm = t.lower()
+                if norm not in desired_by_norm:
+                    desired_by_norm[norm] = t
+                    deduped_themes.append(t)
+
+            existing_by_norm: Dict[str, str] = {}
             q_sig = f"""
                 SELECT
                   asset_group_signal.resource_name,
@@ -7074,18 +7085,25 @@ def update_pmax_asset_group(
                     for r in batch.results:
                         st_txt = str(getattr(getattr(r.asset_group_signal, "search_theme", None), "text", "") or "").strip()
                         rn = str(r.asset_group_signal.resource_name or "")
-                        if st_txt and rn and rn not in to_rem_sig:
-                            to_rem_sig.append(rn)
+                        if st_txt and rn:
+                            norm = st_txt.lower()
+                            existing_by_norm[norm] = rn
+                            if norm not in desired_by_norm and rn not in to_rem_sig:
+                                to_rem_sig.append(rn)
             except GoogleAdsException as ex:
                 raise GoogleAdsHelperError(
                     f"Google Ads API error querying AssetGroupSignals:\n{_format_googleads_exception(ex)}"
                 ) from ex
 
+            for norm, t in desired_by_norm.items():
+                if norm not in existing_by_norm:
+                    to_create_themes.append(t)
+
         for rn in to_rem_sig:
             sop = client.get_type("AssetGroupSignalOperation")
             sop.remove = rn
             sig_ops.append(sop)
-        for theme in cleaned_themes:
+        for theme in to_create_themes:
             sop = client.get_type("AssetGroupSignalOperation")
             sop.create.asset_group = ag_rn
             sop.create.search_theme.text = theme
@@ -7099,11 +7117,11 @@ def update_pmax_asset_group(
                 raise GoogleAdsHelperError(
                     f"Google Ads API error mutating AssetGroupSignals:\n{_format_googleads_exception(ex)}"
                 ) from ex
-            if search_themes is not None:
-                search_theme_count = len(cleaned_themes)
-                updated_fields.append("search_themes")
-            if sig_removals:
-                updated_fields.append("removed_signals")
+        if search_themes is not None:
+            search_theme_count = len(deduped_themes)
+            updated_fields.append("search_themes")
+        if sig_removals:
+            updated_fields.append("removed_signals")
 
     # 4) Campaign-level PMax asset automation settings (Final URL expansion / Text customization)
     automation_out: List[Dict[str, str]] = []
